@@ -8,6 +8,7 @@ use crate::search;
 use crate::timing::Timing;
 use anyhow::Context;
 use serenity::async_trait;
+use serenity::builder::GetMessages;
 use serenity::model::channel::ChannelType;
 use serenity::model::id::{ChannelId, GuildId, MessageId, UserId};
 use serenity::prelude::Context as SerenityContext;
@@ -978,7 +979,10 @@ impl Player {
             Ok(Outcome::Played { starting: true }) => {
                 self.start_next(ctx, config, guild_id, timing).await;
             }
-            // Redraw either way: a cancelled request may have moved the queue.
+            Ok(Outcome::Played { starting: false }) => {
+                self.move_dashboard_down(ctx, config, guild_id).await
+            }
+            // Redraw anyway: a cancelled request may have moved the queue.
             Ok(_) => self.draw_dashboard(ctx, config, guild_id).await,
             Err(failure) => {
                 self.report(ctx, config, guild_id, &heard, &failure).await;
@@ -1507,6 +1511,7 @@ impl Player {
         }
         let (handle, advanced, skipped) =
             start_playable(&self.manager, guild_id, &queue, advanced, timing).await;
+        let started = handle.is_some();
         if let Some(handle) = handle {
             if self.ducks.is_ducked(guild_id) {
                 let _ = handle.set_volume(DUCK_VOLUME);
@@ -1514,7 +1519,7 @@ impl Player {
             self.tracks.set(guild_id, handle.clone());
             self.follow_when_finished(ctx, config, guild_id, handle, advanced.generation);
         }
-        self.draw_dashboard(ctx, config, guild_id).await;
+        draw(&self.board(), ctx, config, guild_id, None, started).await;
         for title in &skipped {
             let failure = Failure::new(
                 Problem::FetchFailed,
@@ -1622,12 +1627,12 @@ impl Player {
                         let _ = handle.add_event(Event::Track(TrackEvent::End), Ended(tx));
                         finished = rx;
                         // Redraw per advance, or the dashboard names a song that already ended.
-                        this.draw_dashboard().await;
+                        this.draw_dashboard(true).await;
                     }
                     None => break,
                 }
             }
-            this.draw_dashboard().await;
+            this.draw_dashboard(false).await;
         });
     }
 
@@ -1639,7 +1644,17 @@ impl Player {
 
     /// Creates or updates the guild's dashboard; skipped silently without a channel.
     pub async fn draw_dashboard(&self, ctx: &SerenityContext, config: &Config, guild_id: GuildId) {
-        draw(&self.board(), ctx, config, guild_id, None).await;
+        draw(&self.board(), ctx, config, guild_id, None, false).await;
+    }
+
+    /// [`Self::draw_dashboard`], reposted at the bottom (same page) if newer messages buried it.
+    pub async fn move_dashboard_down(
+        &self,
+        ctx: &SerenityContext,
+        config: &Config,
+        guild_id: GuildId,
+    ) {
+        draw(&self.board(), ctx, config, guild_id, None, true).await;
     }
 
     /// Shows what is waiting in the queue instead of the now-playing view.
@@ -1661,6 +1676,7 @@ impl Player {
             config,
             guild_id,
             Some(Page::Queue { selected }),
+            false,
         )
         .await;
     }
@@ -1709,7 +1725,15 @@ impl Player {
         config: &Config,
         guild_id: GuildId,
     ) {
-        draw(&self.board(), ctx, config, guild_id, Some(Page::NowPlaying)).await;
+        draw(
+            &self.board(),
+            ctx,
+            config,
+            guild_id,
+            Some(Page::NowPlaying),
+            false,
+        )
+        .await;
     }
 
     /// Toggles repeat-one and redraws; returns the new setting.
@@ -2027,6 +2051,8 @@ impl Player {
         let starting = matches!(outcome, Outcome::Played { starting: true });
         if starting {
             self.start_next(ctx, config, guild_id, timing).await;
+        } else if matches!(outcome, Outcome::Played { .. }) {
+            self.move_dashboard_down(ctx, config, guild_id).await;
         } else {
             self.draw_dashboard(ctx, config, guild_id).await;
         }
@@ -2299,8 +2325,16 @@ struct Follower {
 
 impl Follower {
     /// Draws or updates this guild's dashboard.
-    async fn draw_dashboard(&self) {
-        draw(&self.board, &self.ctx, &self.config, self.guild_id, None).await;
+    async fn draw_dashboard(&self, to_bottom: bool) {
+        draw(
+            &self.board,
+            &self.ctx,
+            &self.config,
+            self.guild_id,
+            None,
+            to_bottom,
+        )
+        .await;
     }
 }
 
@@ -2445,24 +2479,26 @@ impl EventHandler for FirstAudio {
 
 /// Draws the dashboard and keeps its progress bar moving.
 ///
-/// `page` None keeps the current page. Any timer is stopped first so it can't paint
-/// stale state; a new one starts only for a moving bar.
+/// `page` None keeps the current page; `to_bottom` reposts it if buried (see [`paint`]).
+/// Any timer is stopped first so it can't paint stale state; a new one starts only
+/// for a moving bar, and only edits so it never pings the channel.
 async fn draw(
     board: &Board,
     ctx: &SerenityContext,
     config: &Config,
     guild_id: GuildId,
     page: Option<Page>,
+    to_bottom: bool,
 ) {
     board.refreshes.stop(guild_id);
-    if !paint(board, ctx, config, guild_id, page).await {
+    if !paint(board, ctx, config, guild_id, page, to_bottom).await {
         return;
     }
     let (timer_board, ctx, config) = (board.clone(), ctx.clone(), config.clone());
     let timer = tokio::spawn(async move {
         loop {
             tokio::time::sleep(REFRESH_EVERY).await;
-            if !paint(&timer_board, &ctx, &config, guild_id, None).await {
+            if !paint(&timer_board, &ctx, &config, guild_id, None, false).await {
                 break;
             }
         }
@@ -2471,12 +2507,16 @@ async fn draw(
 }
 
 /// Draws a guild's dashboard once; returns whether its bar is worth refreshing.
+///
+/// `to_bottom` (a song started or was added) reposts it when other messages came after
+/// it; anything else only edits, since a repost pings the channel and moves the buttons.
 async fn paint(
     board: &Board,
     ctx: &SerenityContext,
     config: &Config,
     guild_id: GuildId,
     page: Option<Page>,
+    to_bottom: bool,
 ) -> bool {
     let Some(channel) = resolve_alert_channel(ctx, config, guild_id) else {
         return false;
@@ -2512,6 +2552,11 @@ async fn paint(
     };
 
     match dashboards.get(guild_id) {
+        Some(message_id) if to_bottom && is_buried(ctx, channel, message_id).await => {
+            if !repost(ctx, dashboards, guild_id, channel, message_id, view, page).await {
+                return false;
+            }
+        }
         Some(message_id) => match channel
             .edit_message(&ctx.http, message_id, view.clone().into_edit())
             .await
@@ -2522,10 +2567,8 @@ async fn paint(
                 // Message deleted or access lost: post a new one and delete the old.
                 tracing::warn!(guild_id = %guild_id, error = %format!("{e:#}"), "failed to update the dashboard");
                 dashboards.forget(guild_id);
-                let _ = channel.delete_message(&ctx.http, message_id).await;
-                match channel.send_message(&ctx.http, view.into_message()).await {
-                    Ok(sent) => dashboards.set(guild_id, channel, sent.id, page),
-                    Err(_) => return false,
+                if !repost(ctx, dashboards, guild_id, channel, message_id, view, page).await {
+                    return false;
                 }
             }
         },
@@ -2538,6 +2581,42 @@ async fn paint(
         },
     }
     worth_refreshing(page, position.is_some(), paused)
+}
+
+/// Whether anything was posted after the dashboard; one API call. On error it says no,
+/// so a missing permission falls back to a plain edit.
+async fn is_buried(ctx: &SerenityContext, channel: ChannelId, message_id: MessageId) -> bool {
+    channel
+        .messages(&ctx.http, GetMessages::new().after(message_id).limit(1))
+        .await
+        .is_ok_and(|after| !after.is_empty())
+}
+
+/// Posts the dashboard anew at the bottom, then deletes the old one. Sent first so
+/// there is always one; always deleted, or pressing the old one adopts it back and
+/// two dashboards fight. Returns false if the new one could not be posted.
+async fn repost(
+    ctx: &SerenityContext,
+    dashboards: &Dashboards,
+    guild_id: GuildId,
+    channel: ChannelId,
+    old: MessageId,
+    view: dashboard::View,
+    page: Page,
+) -> bool {
+    match channel.send_message(&ctx.http, view.into_message()).await {
+        Ok(sent) => {
+            dashboards.set(guild_id, channel, sent.id, page);
+            if let Err(e) = channel.delete_message(&ctx.http, old).await {
+                tracing::debug!(guild_id = %guild_id, error = %format!("{e:#}"), "the old dashboard could not be deleted");
+            }
+            true
+        }
+        Err(e) => {
+            tracing::warn!(guild_id = %guild_id, error = %format!("{e:#}"), "failed to repost the dashboard");
+            false
+        }
+    }
 }
 
 /// Builds the tone as an in-memory 16-bit PCM WAV, faded to avoid clicks.
