@@ -902,3 +902,20 @@ fn the_music_stays_low_until_every_speaker_is_done() {
     assert!(!ducks.set(guild, 2, false));
     assert!(!ducks.is_ducked(guild));
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_burst_of_messages_moves_the_dashboard_once() {
+    let timers = Refreshes::default();
+    let fired = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let guild = GuildId::new(1);
+    for _ in 0..10 {
+        let fired = fired.clone();
+        debounce(&timers, guild, STICKY_QUIET, async move {
+            fired.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        tokio::time::sleep(STICKY_QUIET / 2).await;
+    }
+    assert_eq!(fired.load(std::sync::atomic::Ordering::SeqCst), 0);
+    tokio::time::sleep(STICKY_QUIET * 2).await;
+    assert_eq!(fired.load(std::sync::atomic::Ordering::SeqCst), 1);
+}

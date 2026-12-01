@@ -138,6 +138,8 @@ pub struct Player {
     dashboards: Dashboards,
     /// The timer per guild that moves the dashboard's progress bar along.
     refreshes: Refreshes,
+    /// Sticky mode's wait per guild for the channel to go quiet before moving the dashboard.
+    stickies: Refreshes,
     /// Resolves a spoken request to a real song before YouTube is searched.
     catalog: Arc<resolve::Catalog>,
     /// The outstanding chooser per guild.
@@ -783,6 +785,11 @@ impl Dashboards {
         self.lock().get(&guild_id).map(|(_, id, _)| *id)
     }
 
+    /// The channel a guild's dashboard is in, if it has one.
+    fn channel(&self, guild_id: GuildId) -> Option<ChannelId> {
+        self.lock().get(&guild_id).map(|(channel, _, _)| *channel)
+    }
+
     /// The page a guild's dashboard is showing.
     fn page(&self, guild_id: GuildId) -> Page {
         self.lock()
@@ -833,6 +840,24 @@ impl Refreshes {
     }
 }
 
+/// How long the dashboard's channel must be quiet before sticky mode moves it down.
+const STICKY_QUIET: Duration = Duration::from_secs(3);
+
+/// Runs `then` once `guild_id` has had no call for `quiet`; each call restarts the wait.
+fn debounce(
+    timers: &Refreshes,
+    guild_id: GuildId,
+    quiet: Duration,
+    then: impl std::future::Future<Output = ()> + Send + 'static,
+) {
+    let wait = tokio::spawn(async move {
+        tokio::time::sleep(quiet).await;
+        // Detached: a message arriving mid-repost must not cut it between post and delete.
+        tokio::spawn(then);
+    });
+    timers.set(guild_id, wait.abort_handle());
+}
+
 /// Whether a fresh dashboard has a moving bar: now-playing, unpaused, with a bar.
 fn worth_refreshing(page: Page, has_bar: bool, paused: bool) -> bool {
     page == Page::NowPlaying && has_bar && !paused
@@ -866,6 +891,7 @@ impl Player {
             tracks: Tracks::default(),
             dashboards: Dashboards::default(),
             refreshes: Refreshes::default(),
+            stickies: Refreshes::default(),
             catalog,
             asks: Asks::default(),
             ducks: Ducks::default(),
@@ -1655,6 +1681,24 @@ impl Player {
         guild_id: GuildId,
     ) {
         draw(&self.board(), ctx, config, guild_id, None, true).await;
+    }
+
+    /// Sticky mode: after someone posts in the dashboard's channel, moves it back down
+    /// once the channel has been quiet for [`STICKY_QUIET`], so a burst reposts once.
+    pub fn message_posted(
+        &self,
+        ctx: &SerenityContext,
+        config: &Config,
+        guild_id: GuildId,
+        channel: ChannelId,
+    ) {
+        if self.dashboards.channel(guild_id) != Some(channel) {
+            return;
+        }
+        let (board, ctx, config) = (self.board(), ctx.clone(), config.clone());
+        debounce(&self.stickies, guild_id, STICKY_QUIET, async move {
+            draw(&board, &ctx, &config, guild_id, None, true).await;
+        });
     }
 
     /// Shows what is waiting in the queue instead of the now-playing view.

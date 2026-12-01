@@ -125,6 +125,8 @@ pub struct Config {
     pub llm_model: String,
     /// Song memory file (`LIBRARY_PATH`); `off` keeps nothing.
     pub library_path: Option<std::path::PathBuf>,
+    /// `STICKY_DASHBOARD`: move the dashboard back down after any message in its channel.
+    pub sticky_dashboard: bool,
 }
 
 /// Song memory path unless `LIBRARY_PATH` is set; the image uses `/data/library.json`.
@@ -214,6 +216,7 @@ impl Config {
                 .filter(|m| !m.is_empty())
                 .unwrap_or_else(|| DEFAULT_LLM_MODEL.to_string()),
             library_path: library_path(std::env::var("LIBRARY_PATH").ok()),
+            sticky_dashboard: env_bool("STICKY_DASHBOARD", false)?,
         })
     }
 }
