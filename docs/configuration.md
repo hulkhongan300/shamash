@@ -15,6 +15,7 @@ the bot at startup instead of silently falling back to a default.
 | `DISCORD_TOKEN` | required | Bot token from the developer portal |
 | `VOICE_CHANNEL_ID` | required | The voice channel the bot watches and joins |
 | `ALERT_CHANNEL_ID` | system channel | Text channel for the dashboard and every other message. Without it, the server's system channel is used, then the first text channel |
+| `STICKY_DASHBOARD` | `false` | Move the dashboard back to the bottom after any message in its channel, once the chat has been quiet for 3 seconds. Asks Discord for message events (not their content). Each move marks the channel unread, and another bot posting there keeps it moving |
 
 **Listening**
 

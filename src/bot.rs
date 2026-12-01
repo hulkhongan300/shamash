@@ -20,6 +20,7 @@ use serenity::model::application::{
     CommandInteraction, CommandOptionType, ComponentInteraction, ComponentInteractionDataKind,
     Interaction, ResolvedValue,
 };
+use serenity::model::channel::Message;
 use serenity::model::gateway::Ready;
 use serenity::model::id::{ChannelId, GuildId, MessageId, UserId};
 use serenity::model::voice::VoiceState;
@@ -49,7 +50,11 @@ pub async fn start(config: Config) -> anyhow::Result<()> {
     ));
     log_configuration(&config, &big_models);
 
-    let intents = GatewayIntents::GUILDS | GatewayIntents::GUILD_VOICE_STATES;
+    let mut intents = GatewayIntents::GUILDS | GatewayIntents::GUILD_VOICE_STATES;
+    // Not privileged, and without MESSAGE_CONTENT: sticky mode only needs to know a message came.
+    if config.sticky_dashboard {
+        intents |= GatewayIntents::GUILD_MESSAGES;
+    }
     let mut client = Client::builder(&config.discord_token, intents)
         .event_handler(Handler)
         .register_songbird_from_config(decode_config())
@@ -112,6 +117,7 @@ fn log_configuration(config: &Config, big_models: &BigModels) {
         voice_channel = config.voice_channel_id,
         text_channel = %text_channel,
         resolve_budget_ms = config.resolve_budget.as_millis() as u64,
+        sticky_dashboard = config.sticky_dashboard,
         yt_dlp = %yt_dlp,
         "Shamash starting up"
     );
@@ -234,6 +240,20 @@ impl EventHandler for Handler {
 
         if let Err(e) = service.sync_channel(&ctx, guild_id).await {
             tracing::warn!(guild_id = %guild_id, error = %format!("{e:#}"), "voice channel sync failed");
+        }
+    }
+
+    /// Only arrives in sticky mode, the one time the `GUILD_MESSAGES` intent is asked for.
+    async fn message(&self, ctx: Context, message: Message) {
+        let Some(guild_id) = message.guild_id else {
+            return;
+        };
+        // The bot's own posts (dashboards, notices) would otherwise chase themselves.
+        if message.author.id == ctx.cache.current_user().id {
+            return;
+        }
+        if let Some((config, player)) = ready(&ctx).await {
+            player.message_posted(&ctx, &config, guild_id, message.channel_id);
         }
     }
 
