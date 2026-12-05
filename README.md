@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/grovvy-icon-500.svg" alt="Shamash icon" width="160">
+</p>
+
 # Shamash
 
 A wake-word Discord music bot written in Rust.
