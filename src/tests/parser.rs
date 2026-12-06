@@ -113,14 +113,14 @@ fn the_gate_wakes_however_the_wake_model_spells_groovy_play() {
         "Rove, play Dracula by",
         "Groovey played Dracula.",
         "Provey play seventeen",
-        "Review play blinding lights",
         "shemash play despacito",
     ] {
         assert!(parser.wakes_on(heard), "the gate missed {heard:?}");
     }
 }
 
-/// How the request model wrote it; there, "Ruby" is a name, not "groovy".
+/// How the request model wrote it. Parakeet 0.6B writes "Ruby" for most voices,
+/// so a "Ruby, play your card" said to a person is queued too.
 #[test]
 fn a_command_is_heard_however_the_request_model_spells_groovy_play() {
     let parser = parser();
@@ -132,11 +132,27 @@ fn a_command_is_heard_however_the_request_model_spells_groovy_play() {
         ("Ruvie played Dracula.", "dracula"),
         ("Groovy played Blinding Lights.", "blinding lights"),
         ("Rovie play seventeen", "seventeen"),
+        ("Ruby put on Hotel California.", "hotel california"),
+        ("Robbie, play Bohemian Rhapsody.", "bohemian rhapsody"),
+        ("Broovy play some daft punk.", "some daft punk"),
     ] {
         assert!(parser.wakes_on(heard), "the gate missed {heard:?}");
         assert_eq!(parser.command(heard).map(|r| r.query).as_deref(), Ok(query));
     }
-    for heard in ["Ruby, play your card.", "Robbie played the drums."] {
+    assert_eq!(parser.control("Ruby skip."), Some(Control::Skip));
+}
+
+/// Sound-alikes with a front first vowel, which woke the bot in tests with 27 voices.
+#[test]
+fn a_sound_alike_with_another_vowel_is_not_groovy() {
+    let parser = parser();
+    for heard in [
+        "I'll drive, can you play the next round?",
+        "That was a brave play.",
+        "Harvey, would you play it?",
+        "Review play blinding lights",
+    ] {
+        assert!(!parser.wakes_on(heard), "the gate woke on {heard:?}");
         assert!(parser.command(heard).is_err(), "{heard:?} is not a command");
     }
 }

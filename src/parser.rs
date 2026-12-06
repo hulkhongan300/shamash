@@ -129,26 +129,29 @@ fn control_word(words: &[&str]) -> Option<Control> {
 /// They lose vowels and the first consonant ("rove", "Roovy" for "groovy") but
 /// keep the rest, so the consonants are compared: all the same, or the same but
 /// for the first. The word must also end alike, in a vowel or not, which keeps
-/// "rob played" out. Under three consonants it must be exact, or "bot" would
-/// wake on "but". `b_is_v` is for the wake model, which writes "ruby" for
-/// "groovy"; from the request model, "Ruby" is somebody's name.
-fn sounds_like(heard: &str, wake: &str, b_is_v: bool) -> bool {
+/// "rob played" out, and its first vowel must be as far back ("o"/"u" or not),
+/// which keeps "drive", "brave" and "Harvey" out. Under three consonants it
+/// must be exact, or "bot" would wake on "but". "b" counts as "v" because both
+/// models write "Ruby" for "groovy".
+fn sounds_like(heard: &str, wake: &str) -> bool {
     if heard == wake {
         return true;
     }
     let ends_in_vowel = |word: &str| word.ends_with(['a', 'e', 'i', 'o', 'u', 'y', 'w']);
-    let (h, w) = (consonants(heard, b_is_v), consonants(wake, b_is_v));
+    let back_vowel =
+        |word: &str| matches!(word.chars().find(|c| "aeiou".contains(*c)), Some('o' | 'u'));
+    let (h, w) = (consonants(heard), consonants(wake));
     w.len() >= 3
         && ends_in_vowel(heard) == ends_in_vowel(wake)
+        && back_vowel(heard) == back_vowel(wake)
         && (h == w || h[..] == w[1..] || (h.len() == w.len() && h[1..] == w[1..]))
 }
 
 /// A word's consonants, with letters that sound alike merged and repeats dropped.
-fn consonants(word: &str, b_is_v: bool) -> Vec<char> {
+fn consonants(word: &str) -> Vec<char> {
     let mut out: Vec<char> = Vec::new();
     for c in word.chars() {
         let c = match c {
-            'b' | 'p' if !b_is_v => 'b',
             'b' | 'f' | 'p' | 'v' => 'v',
             'c' | 'g' | 'j' | 'k' | 'q' => 'g',
             'd' | 't' => 't',
@@ -243,25 +246,23 @@ impl CommandParser {
     /// By sound, not spelling: spelled exactly, four in five requests were missed
     /// in tests with 40 voices, as both models drop or swap the "g" ("ruby
     /// played", "Roovy, play").
-    fn request_start(&self, words: &[&str], at: usize, b_is_v: bool) -> Option<usize> {
-        if !self.sounds_like_wake(words[at], b_is_v) {
+    fn request_start(&self, words: &[&str], at: usize) -> Option<usize> {
+        if !self.sounds_like_wake(words[at]) {
             return None;
         }
         after_verb(&words[at + 1..]).map(|request| words.len() - request.len())
     }
 
-    fn sounds_like_wake(&self, word: &str, b_is_v: bool) -> bool {
-        self.wake_words
-            .iter()
-            .any(|wake| sounds_like(word, wake, b_is_v))
+    fn sounds_like_wake(&self, word: &str) -> bool {
+        self.wake_words.iter().any(|wake| sounds_like(word, wake))
     }
 
     /// The first "<wake word> <control>" in `text`, matched by sound like a request.
-    fn find_control(&self, text: &str, b_is_v: bool) -> Option<Control> {
+    fn find_control(&self, text: &str) -> Option<Control> {
         let text = normalize(text);
         let words: Vec<&str> = text.split(' ').filter(|w| !w.is_empty()).collect();
         (0..words.len()).find_map(|at| {
-            self.sounds_like_wake(words[at], b_is_v)
+            self.sounds_like_wake(words[at])
                 .then(|| control_word(&words[at + 1..]))
                 .flatten()
         })
@@ -269,12 +270,12 @@ impl CommandParser {
 
     /// The control in the request model's "groovy skip", "groovy stop" and so on.
     pub fn control(&self, transcript: &str) -> Option<Control> {
-        self.find_control(transcript, false)
+        self.find_control(transcript)
     }
 
     /// Whether the wake model's window holds "<wake word> unlock", the one command heard while locked.
     pub fn unlocks_on(&self, window: &str) -> bool {
-        self.find_control(window, true) == Some(Control::Unlock)
+        self.find_control(window) == Some(Control::Unlock)
     }
 
     /// The request in "<wake word> play <request>", or `None`.
@@ -305,16 +306,15 @@ impl CommandParser {
     pub fn wakes_on(&self, window: &str) -> bool {
         let text = normalize(window);
         let words: Vec<&str> = text.split(' ').filter(|w| !w.is_empty()).collect();
-        (0..words.len()).any(|at| self.request_start(&words, at, true).is_some())
-            || self.find_control(window, true).is_some()
+        (0..words.len()).any(|at| self.request_start(&words, at).is_some())
+            || self.find_control(window).is_some()
     }
 
     /// The words after the first "<wake word> play", or another way to ask, are the request.
     pub fn command(&self, transcript: &str) -> Result<PlayRequest, ParseMiss> {
         let text = normalize(transcript);
         let words: Vec<&str> = text.split(' ').filter(|w| !w.is_empty()).collect();
-        let Some(start) = (0..words.len()).find_map(|at| self.request_start(&words, at, false))
-        else {
+        let Some(start) = (0..words.len()).find_map(|at| self.request_start(&words, at)) else {
             return Err(if words.iter().any(|w| self.is_wake_word(w)) {
                 ParseMiss::NoPlayVerb
             } else {
