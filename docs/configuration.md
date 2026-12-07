@@ -96,6 +96,21 @@ so the English-only wake model just uses `en`. The bot will not start if a
 model knows none of them. Unset, Whisper detects among all 100 languages. Some
 models (Canary, Nemotron) produce no text without a hint, so set one for those.
 
+### Portuguese
+
+Commands can be said in Portuguese ("groovy, toca Garota de Ipanema"; see
+[usage](usage.md)) once the request model writes Portuguese. Whisper does;
+Parakeet v2 does not. Parakeet v3 is as fast and knows 25 European languages:
+
+```sh
+REQUEST_MODEL=handy-computer/parakeet-tdt-0.6b-v3-gguf/parakeet-tdt-0.6b-v3-Q8_0.gguf
+ASR_LANGUAGE=en,pt
+```
+
+The wake model stays English only. In tests with four synthesised Portuguese
+voices it woke on 1 of 120 Portuguese commands, so for now this works mostly
+for speakers who say "groovy" the English way.
+
 ## Choosing wake words
 
 Pick a word of two or more syllables that nobody in the channel says to each

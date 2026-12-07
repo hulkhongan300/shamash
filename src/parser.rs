@@ -22,12 +22,34 @@ const ASKS: &[&[&str]] = &[
     &["could", "you"],
     &["would", "you"],
     &["will", "you"],
+    // Portuguese: "groovy, podes tocar".
+    &["podes"],
+    &["pode"],
+    &["podias"],
+    &["consegues"],
 ];
+
+/// "please", in English or Portuguese, before the verb.
+const PLEASE: &[&[&str]] = &[&["please"], &["por", "favor"]];
 
 /// Verbs that ask for a song after the wake word; the models often write "play" as "played".
 ///
 /// Not "queue": the wake model runs it into the next word ("cubohemian rhapsody").
-const VERBS: &[&[&str]] = &[&["play"], &["played"], &["put", "on"], &["throw", "on"]];
+/// The Portuguese ones need a model that writes Portuguese, such as Parakeet v3;
+/// "toka" is how the English wake model writes "toca".
+const VERBS: &[&[&str]] = &[
+    &["play"],
+    &["played"],
+    &["put", "on"],
+    &["throw", "on"],
+    &["toca"],
+    &["toka"],
+    &["tocar"],
+    &["põe"],
+    &["poe"],
+    &["coloca"],
+    &["mete"],
+];
 
 /// A spoken command that controls playback instead of asking for a song.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +89,14 @@ const CONTROLS: &[(&[&str], Control)] = &[
     (&["unpause"], Control::Resume),
     (&["un", "pause"], Control::Resume),
     (&["continue"], Control::Resume),
+    (&["passa"], Control::Skip),
+    (&["próxima"], Control::Skip),
+    (&["proxima"], Control::Skip),
+    (&["salta"], Control::Skip),
+    (&["para"], Control::Stop),
+    (&["pára"], Control::Stop),
+    (&["pausa"], Control::Pause),
+    (&["continua"], Control::Resume),
     (&["version"], Control::Version),
     (&["your", "version"], Control::Version),
     (&["what", "version"], Control::Version),
@@ -87,6 +117,12 @@ const TAILS: &[&[&str]] = &[
     &["the", "song"],
     &["this", "one"],
     &["the", "music"],
+    &["à", "frente"],
+    &["a", "frente"],
+    &["esta", "música"],
+    &["essa", "música"],
+    &["a", "música"],
+    &["por", "favor"],
     &["song"],
     &["one"],
     &["music"],
@@ -100,7 +136,10 @@ fn after_ask<'a>(words: &'a [&'a str]) -> &'a [&'a str] {
         .iter()
         .find_map(|ask| words.strip_prefix(*ask))
         .unwrap_or(words);
-    words.strip_prefix(&["please"]).unwrap_or(words)
+    PLEASE
+        .iter()
+        .find_map(|please| words.strip_prefix(*please))
+        .unwrap_or(words)
 }
 
 /// What follows "[could you] [please] <verb>" at the start of `words`, if a verb is there.
@@ -493,7 +532,7 @@ pub fn readings(phrase: &str) -> Vec<(Option<String>, Option<String>)> {
 fn normalize(text: &str) -> String {
     let filtered: String = text
         .chars()
-        .map(|c| c.to_ascii_lowercase())
+        .flat_map(char::to_lowercase)
         .filter(|c| c.is_alphanumeric() || c.is_whitespace())
         .collect();
     filtered.split_whitespace().collect::<Vec<_>>().join(" ")
