@@ -22,6 +22,14 @@ Tame Impala"**. After "groovy" has to come "play", "put on" or "throw on",
 with at most "can you", "could you", "would you", "will you" and "please"
 before it. "Queue" does not work: the speech models run it into the next word.
 
+In Portuguese: **"Groovy, toca Garota de Ipanema"**, **"Groovy, põe Xutos e
+Pontapés"**, **"Groovy, coloca Evidências"**, **"Groovy, podes tocar
+Dracula?"**, and the controls **"Groovy, passa à frente"** or **"próxima"**
+(skip), **"para"** (stop), **"pausa"** and **"continua"**. This needs a request
+model that writes Portuguese, see [Portuguese](configuration.md#portuguese).
+The small wake model only knows English, so it wakes far less often for
+Portuguese than for English.
+
 What people say to each other is left alone: "that's so groovy", "I told groovy
 to play something" and "this song has a great groove" do not wake it. The
 speech models rarely spell "groovy" right ("Roovy, play", "rove played"), so it

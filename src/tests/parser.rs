@@ -753,3 +753,45 @@ fn only_unlock_is_heard_while_locked() {
     assert!(!parser.unlocks_on("groovy lock"));
     assert!(!parser.unlocks_on("groovy play dracula"));
 }
+
+/// How Parakeet v3 with `ASR_LANGUAGE=en,pt` writes Portuguese commands.
+#[test]
+fn portuguese_commands_are_heard() {
+    let parser = parser();
+    for (heard, query) in [
+        ("Groovy, toca Garota de Ipanema.", "garota de ipanema"),
+        ("Groovy, põe Xutos e Pontapés.", "xutos e pontapés"),
+        (
+            "Groovy, podes tocar Bohemian Rhapsody?",
+            "bohemian rhapsody",
+        ),
+        ("Groovy, por favor toca Evidências", "evidências"),
+        ("Groovy, coloca Amor de Água Fresca", "amor de água fresca"),
+    ] {
+        assert!(parser.wakes_on(heard), "the gate missed {heard:?}");
+        assert_eq!(
+            parser.command(heard).map(|r| r.query).as_deref(),
+            Ok(query),
+            "for {heard:?}"
+        );
+    }
+    for (heard, control) in [
+        ("Groovy, passa à frente.", Control::Skip),
+        ("Groovy, próxima.", Control::Skip),
+        ("Groovy, para a música.", Control::Stop),
+        ("Groovy, pausa.", Control::Pause),
+        ("Groovy, continua por favor.", Control::Resume),
+    ] {
+        assert!(parser.wakes_on(heard), "the gate missed {heard:?}");
+        assert_eq!(parser.control(heard), Some(control), "for {heard:?}");
+    }
+    for heard in [
+        "Ele toca guitarra muito bem.",
+        "Põe a mesa para o jantar.",
+        "Para com isso, já chega.",
+        "groovy, para onde vamos?",
+    ] {
+        assert!(!parser.wakes_on(heard), "the gate woke on {heard:?}");
+        assert!(parser.command(heard).is_err(), "{heard:?} is not a command");
+    }
+}
