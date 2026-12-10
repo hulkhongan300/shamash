@@ -17,6 +17,73 @@ fn a_redraw_keeps_the_page_the_dashboard_is_on() {
     assert_eq!(dashboards.page(guild), Page::NowPlaying);
 }
 
+/// A press turns the page as it arrives; a press that turns none keeps the page.
+#[test]
+fn adopting_a_press_turns_or_keeps_the_page() {
+    let guild = GuildId::new(11);
+    let dashboards = Dashboards::default();
+    let (channel, message) = (ChannelId::new(1), MessageId::new(2));
+
+    dashboards.adopt(
+        guild,
+        channel,
+        message,
+        Some(Page::Queue { selected: None }),
+    );
+    assert_eq!(dashboards.page(guild), Page::Queue { selected: None });
+    dashboards.adopt(guild, channel, message, None);
+    assert_eq!(
+        dashboards.page(guild),
+        Page::Queue { selected: None },
+        "pause keeps it"
+    );
+    // Remove then Back: the last press wins, whatever order their draws finish in.
+    dashboards.adopt(guild, channel, message, Some(Page::NowPlaying));
+    assert_eq!(dashboards.page(guild), Page::NowPlaying);
+    assert_eq!(dashboards.get(guild), Some(message));
+}
+
+/// A page turn landing after the question was answered must not bring it back.
+#[test]
+fn a_late_page_turn_cannot_reopen_an_answered_question() {
+    let guild = GuildId::new(11);
+    let asks = Asks::default();
+    let mut ask = ask_with(10, Owner::Voice);
+    ask.posted = Some((ChannelId::new(1), MessageId::new(2)));
+    asks.replace(guild, ask.clone());
+
+    let mut turned = ask.clone();
+    turned.page = 1;
+    asks.clear(guild);
+    asks.set(guild, turned.clone());
+    assert!(asks.lock().get(&guild).is_none(), "answered stays answered");
+
+    asks.replace(guild, ask);
+    asks.set(guild, turned);
+    assert_eq!(
+        asks.lock().get(&guild).map(|a| a.page),
+        Some(1),
+        "still open: turned"
+    );
+}
+
+/// A press on an older chooser must not pick from the newer one by button number.
+#[test]
+fn only_the_open_question_message_can_be_answered() {
+    let guild = GuildId::new(11);
+    let asks = Asks::default();
+    let (older, newer) = (MessageId::new(2), MessageId::new(3));
+    let mut ask = ask_with(5, Owner::Voice);
+    ask.posted = Some((ChannelId::new(1), newer));
+    asks.replace(guild, ask);
+
+    assert!(asks.get(guild, newer).is_some());
+    assert!(
+        asks.get(guild, older).is_none(),
+        "the replaced chooser is no longer on offer"
+    );
+}
+
 /// Only a moving bar is redrawn: not paused, not behind the queue view, not without a bar.
 #[test]
 fn only_a_moving_progress_bar_is_refreshed() {
@@ -838,12 +905,12 @@ fn ownership_differs_between_a_typed_and_a_spoken_question() {
     let other = UserId::new(43);
     assert!(!asks_answers(&asks, guild, asker), "nothing to answer");
 
-    asks.set(guild, ask_with(5, Owner::User(asker)));
+    asks.replace(guild, ask_with(5, Owner::User(asker)));
     assert!(asks_answers(&asks, guild, asker));
     assert!(!asks_answers(&asks, guild, other), "someone else must not");
 
     // The bot can't tell who spoke, so the channel's own check is the only one.
-    asks.set(guild, ask_with(5, Owner::Voice));
+    asks.replace(guild, ask_with(5, Owner::Voice));
     assert!(asks_answers(&asks, guild, other));
 }
 

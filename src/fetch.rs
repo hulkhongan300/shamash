@@ -69,7 +69,13 @@ pub async fn fetch(
     }
 
     let stream = match extract(url, timing).await {
-        Ok(json) => pick_streamable(&json),
+        Ok(json) => match pick_streamable(&json) {
+            Some(stream) => {
+                wait_until_open(&stream, opens_in(&json), timing).await;
+                Some(stream)
+            }
+            None => None,
+        },
         // No extraction just means the download path.
         Err(e) => {
             tracing::debug!("could not extract {url}, so it will be downloaded: {e:#}");
@@ -162,6 +168,45 @@ async fn extract(url: &str, timing: &Timing) -> anyhow::Result<serde_json::Value
     serde_json::from_slice(&output.stdout).context("yt-dlp printed no usable json")
 }
 
+/// The longest a fresh stream is waited for; past it the probe decides as usual.
+const MAX_OPENING_WAIT: Duration = Duration::from_secs(8);
+
+/// How long until YouTube serves a freshly extracted URL: it 403s for a few seconds
+/// first, and yt-dlp reports when that ends as `available_at` (unix seconds).
+fn opens_in(json: &serde_json::Value) -> Option<Duration> {
+    let opens_at = json
+        .get("formats")?
+        .as_array()?
+        .iter()
+        .filter_map(|format| format.get("available_at")?.as_f64())
+        .reduce(f64::max)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs_f64();
+    Some(Duration::from_secs_f64((opens_at - now).max(0.0)).min(MAX_OPENING_WAIT))
+}
+
+/// Polls a fresh stream until it serves or `opens_in` passes, so the probe at playback
+/// doesn't see the opening 403 and fall back to a full yt-dlp download.
+/// It often opens well before `available_at`, hence polling rather than sleeping.
+async fn wait_until_open(stream: &Streamable, opens_in: Option<Duration>, timing: &Timing) {
+    let Some(opens_in) = opens_in.filter(|wait| !wait.is_zero()) else {
+        return;
+    };
+    let started = std::time::Instant::now();
+    let deadline = started + opens_in;
+    while !usable_within(stream, STREAM_BUDGET, &Timing::default()).await
+        && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(OPENING_POLL).await;
+    }
+    timing.record("fetch.stream_opening", started.elapsed());
+}
+
+/// How often a fresh stream is retried while it is still refused.
+const OPENING_POLL: Duration = Duration::from_millis(300);
+
 /// The best decodable format, in [`DECODABLE_FORMAT`]'s order; ties go to bitrate.
 fn pick_streamable(json: &serde_json::Value) -> Option<Streamable> {
     use serde_json::Value;
@@ -171,6 +216,11 @@ fn pick_streamable(json: &serde_json::Value) -> Option<Streamable> {
         let acodec = format.get("acodec")?.as_str().unwrap_or("none");
         let ext = format.get("ext")?.as_str().unwrap_or_default();
         if acodec == "none" {
+            return None;
+        }
+        // Symphonia's AAC decoder fails on HE-AAC (40.5) and surround ("aac too complex").
+        let channels = format.get("audio_channels").and_then(Value::as_u64);
+        if acodec.starts_with("mp4a.40.5") || channels.is_some_and(|channels| channels > 2) {
             return None;
         }
         if acodec.starts_with("mp4a") || ext == "m4a" {

@@ -138,6 +138,8 @@ pub struct Player {
     dashboards: Dashboards,
     /// The timer per guild that moves the dashboard's progress bar along.
     refreshes: Refreshes,
+    /// Held while a dashboard is drawn, so two quick presses land in the order pressed.
+    drawing: Busy,
     /// Sticky mode's wait per guild for the channel to go quiet before moving the dashboard.
     stickies: Refreshes,
     /// Resolves a spoken request to a real song before YouTube is searched.
@@ -324,8 +326,24 @@ impl Offer {
 struct Asks(Arc<Mutex<HashMap<GuildId, Ask>>>);
 
 impl Asks {
+    /// Stores a turned page only if its question is still the open one, so a page
+    /// turning while the question is answered or replaced can't bring it back.
     fn set(&self, guild_id: GuildId, ask: Ask) {
-        self.lock().insert(guild_id, ask);
+        let mut asks = self.lock();
+        if asks
+            .get(&guild_id)
+            .is_some_and(|open| open.posted == ask.posted)
+        {
+            asks.insert(guild_id, ask);
+        }
+    }
+
+    /// The open question, only if it was posted as `message`.
+    fn get(&self, guild_id: GuildId, message: MessageId) -> Option<Ask> {
+        self.lock()
+            .get(&guild_id)
+            .filter(|ask| ask.posted.is_some_and(|(_, posted)| posted == message))
+            .cloned()
     }
 
     /// Puts the new question in place and hands back the one it replaced.
@@ -771,7 +789,7 @@ struct Dashboards(Arc<Mutex<HashMap<GuildId, Dashboard>>>);
 
 /// Which view a guild's dashboard is currently showing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Page {
+pub enum Page {
     NowPlaying,
     /// The queue, with the id of the waiting song picked for editing, if any.
     Queue {
@@ -801,6 +819,22 @@ impl Dashboards {
     /// Records where a guild's dashboard lives and what it is showing.
     fn set(&self, guild_id: GuildId, channel_id: ChannelId, message_id: MessageId, page: Page) {
         self.lock().insert(guild_id, (channel_id, message_id, page));
+    }
+
+    /// Records the pressed message, and `page` if the press turns one, in one step,
+    /// so a draw finishing in between can't have its page overwritten.
+    fn adopt(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        message_id: MessageId,
+        page: Option<Page>,
+    ) {
+        let mut all = self.lock();
+        let page = page
+            .or_else(|| all.get(&guild_id).map(|(_, _, page)| *page))
+            .unwrap_or(Page::NowPlaying);
+        all.insert(guild_id, (channel_id, message_id, page));
     }
 
     /// Forgets a guild's dashboard, so the next update posts a new one.
@@ -870,6 +904,7 @@ struct Board {
     queues: Queues,
     tracks: Tracks,
     refreshes: Refreshes,
+    drawing: Busy,
 }
 
 impl Player {
@@ -880,6 +915,7 @@ impl Player {
             queues: self.queues.clone(),
             tracks: self.tracks.clone(),
             refreshes: self.refreshes.clone(),
+            drawing: self.drawing.clone(),
         }
     }
 
@@ -891,6 +927,7 @@ impl Player {
             tracks: Tracks::default(),
             dashboards: Dashboards::default(),
             refreshes: Refreshes::default(),
+            drawing: Busy::default(),
             stickies: Refreshes::default(),
             catalog,
             asks: Asks::default(),
@@ -1662,10 +1699,17 @@ impl Player {
         });
     }
 
-    /// Adopts a pressed dashboard, since ids are lost on restart.
-    pub fn adopt_dashboard(&self, guild_id: GuildId, channel_id: ChannelId, message_id: MessageId) {
-        let page = self.dashboards.page(guild_id);
-        self.dashboards.set(guild_id, channel_id, message_id, page);
+    /// Adopts a pressed dashboard, since ids are lost on restart, and turns to `page` if given.
+    /// Call it as the press arrives: every later draw shows the newest press's page, in press order.
+    pub fn adopt_dashboard(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        message_id: MessageId,
+        page: Option<Page>,
+    ) {
+        self.dashboards
+            .adopt(guild_id, channel_id, message_id, page);
     }
 
     /// Creates or updates the guild's dashboard; skipped silently without a channel.
@@ -1701,31 +1745,8 @@ impl Player {
         });
     }
 
-    /// Shows what is waiting in the queue instead of the now-playing view.
-    pub async fn show_queue(&self, ctx: &SerenityContext, config: &Config, guild_id: GuildId) {
-        self.pick_in_queue(ctx, config, guild_id, None).await;
-    }
-
-    /// Redraws the queue view with `selected` picked for editing.
-    pub async fn pick_in_queue(
-        &self,
-        ctx: &SerenityContext,
-        config: &Config,
-        guild_id: GuildId,
-        selected: Option<u64>,
-    ) {
-        draw(
-            &self.board(),
-            ctx,
-            config,
-            guild_id,
-            Some(Page::Queue { selected }),
-            false,
-        )
-        .await;
-    }
-
     /// Removes or moves waiting song `id` and redraws; by id, so a stale pick touches nothing else.
+    /// The page (with the moved song kept picked) was set by [`Self::adopt_dashboard`].
     pub async fn edit_queue(
         &self,
         ctx: &SerenityContext,
@@ -1735,49 +1756,25 @@ impl Player {
         id: u64,
     ) {
         let queue = self.queues.get(guild_id);
-        let selected = match edit {
-            dashboard::Edit::Remove => {
-                match queue.remove(id) {
-                    Some(song) => {
-                        tracing::info!(guild_id = %guild_id, title = %song.title, "removed from the queue")
-                    }
-                    None => {
-                        tracing::info!(guild_id = %guild_id, id, "the song to remove is no longer waiting")
-                    }
-                }
-                None
-            }
-            dashboard::Edit::Shift(shift) => match queue.shift(id, shift) {
-                Some(position) => {
-                    tracing::info!(guild_id = %guild_id, id, ?shift, position, "moved in the queue");
-                    // Kept picked, so pressing up again moves it again.
-                    Some(id)
+        match edit {
+            dashboard::Edit::Remove => match queue.remove(id) {
+                Some(song) => {
+                    tracing::info!(guild_id = %guild_id, title = %song.title, "removed from the queue")
                 }
                 None => {
-                    tracing::info!(guild_id = %guild_id, id, "the song to move is no longer waiting");
-                    None
+                    tracing::info!(guild_id = %guild_id, id, "the song to remove is no longer waiting")
                 }
             },
-        };
-        self.pick_in_queue(ctx, config, guild_id, selected).await;
-    }
-
-    /// Goes back from the queue view to the now-playing one.
-    pub async fn show_now_playing(
-        &self,
-        ctx: &SerenityContext,
-        config: &Config,
-        guild_id: GuildId,
-    ) {
-        draw(
-            &self.board(),
-            ctx,
-            config,
-            guild_id,
-            Some(Page::NowPlaying),
-            false,
-        )
-        .await;
+            dashboard::Edit::Shift(shift) => match queue.shift(id, shift) {
+                Some(position) => {
+                    tracing::info!(guild_id = %guild_id, id, ?shift, position, "moved in the queue")
+                }
+                None => {
+                    tracing::info!(guild_id = %guild_id, id, "the song to move is no longer waiting")
+                }
+            },
+        }
+        self.draw_dashboard(ctx, config, guild_id).await;
     }
 
     /// Toggles repeat-one and redraws; returns the new setting.
@@ -1923,17 +1920,22 @@ impl Player {
         });
     }
 
-    /// Turns to the next page of a `/play` search; returns whether it moved.
-    pub async fn next_page(&self, ctx: &SerenityContext, guild_id: GuildId) -> bool {
+    /// Turns to the next page of the search posted as `message`; returns whether it moved.
+    pub async fn next_page(
+        &self,
+        ctx: &SerenityContext,
+        guild_id: GuildId,
+        message: MessageId,
+    ) -> bool {
         // Bumped on a copy and stored only if the redraw landed, so racing presses stay consistent.
-        let Some(mut ask) = self.ask_for(guild_id) else {
+        let Some(mut ask) = self.ask_for(guild_id, message) else {
             return false;
         };
         if !ask.has_next() {
             return false;
         }
         ask.page += 1;
-        if self.redraw_ask(ctx, guild_id, ask.view()).await {
+        if self.redraw_ask(ctx, guild_id, &ask).await {
             self.asks.set(guild_id, ask);
             true
         } else {
@@ -1941,23 +1943,26 @@ impl Player {
         }
     }
 
-    /// Plays the song a `/play` search put at `index`.
+    /// Plays the song the search posted as `message` put at `index`.
     pub async fn play_asked(
         self: &Arc<Self>,
         ctx: &SerenityContext,
         config: &Config,
         guild_id: GuildId,
+        message: MessageId,
         index: usize,
     ) -> anyhow::Result<()> {
         let ask = self
-            .ask_for(guild_id)
+            .ask_for(guild_id, message)
             .context("that search is no longer on offer; run /play again")?;
         let offer = ask
             .offers
             .get(index)
             .cloned()
             .with_context(|| "that song is not in the search")?;
-        self.asks.clear(guild_id);
+        if let Some((channel_id, message_id)) = ask.posted {
+            self.asks.clear_if(guild_id, channel_id, message_id);
+        }
         if let Offer::Album(album) = &offer {
             self.play_album(ctx, config, guild_id, &ask.query, album)
                 .await;
@@ -1973,14 +1978,14 @@ impl Player {
             .await
     }
 
-    /// Whether the guild still holds a question to answer.
-    pub fn has_ask(&self, guild_id: GuildId) -> bool {
-        self.ask_for(guild_id).is_some()
+    /// Whether `message` is the guild's open question, not an older or expired one.
+    pub fn has_ask(&self, guild_id: GuildId, message: MessageId) -> bool {
+        self.ask_for(guild_id, message).is_some()
     }
 
     /// Whether the question came from speech (channel answers) rather than `/play` (typer answers).
-    pub fn ask_is_spoken(&self, guild_id: GuildId) -> bool {
-        self.ask_for(guild_id)
+    pub fn ask_is_spoken(&self, guild_id: GuildId, message: MessageId) -> bool {
+        self.ask_for(guild_id, message)
             .is_some_and(|ask| matches!(ask.owner, Owner::Voice))
     }
 
@@ -2314,36 +2319,36 @@ impl Player {
     }
 
     /// Throws a `/play` search away, for "None of these".
-    pub fn dismiss_ask(&self, guild_id: GuildId) -> bool {
-        self.asks.clear(guild_id)
+    pub fn dismiss_ask(&self, guild_id: GuildId, message: MessageId) -> bool {
+        self.ask_for(guild_id, message)
+            .and_then(|ask| ask.posted)
+            .is_some_and(|(channel_id, message_id)| {
+                self.asks.clear_if(guild_id, channel_id, message_id)
+            })
     }
 
     /// Whether `user` may answer; a spoken question is the channel's, checked by the caller.
-    pub fn ask_belongs_to(&self, guild_id: GuildId, user: UserId) -> bool {
-        match self.ask_for(guild_id).map(|ask| ask.owner) {
+    pub fn ask_belongs_to(&self, guild_id: GuildId, message: MessageId, user: UserId) -> bool {
+        match self.ask_for(guild_id, message).map(|ask| ask.owner) {
             Some(Owner::User(asker)) => asker == user,
             Some(Owner::Voice) => true,
             None => false,
         }
     }
 
-    /// The guild's outstanding search, if it has one.
-    fn ask_for(&self, guild_id: GuildId) -> Option<Ask> {
-        self.asks.lock().get(&guild_id).cloned()
+    /// The guild's outstanding search, if `message` is it: a press on an older chooser
+    /// must not answer the newer one with the same button number.
+    fn ask_for(&self, guild_id: GuildId, message: MessageId) -> Option<Ask> {
+        self.asks.get(guild_id, message)
     }
 
-    /// Edits the outstanding search's message in place.
-    async fn redraw_ask(
-        &self,
-        ctx: &SerenityContext,
-        guild_id: GuildId,
-        message: dashboard::View,
-    ) -> bool {
-        let Some((channel_id, message_id)) = self.ask_for(guild_id).and_then(|a| a.posted) else {
+    /// Edits the search's message in place to show `ask`'s page.
+    async fn redraw_ask(&self, ctx: &SerenityContext, guild_id: GuildId, ask: &Ask) -> bool {
+        let Some((channel_id, message_id)) = ask.posted else {
             return false;
         };
         match channel_id
-            .edit_message(&ctx.http, message_id, message.clone().into_edit())
+            .edit_message(&ctx.http, message_id, ask.view().into_edit())
             .await
         {
             Ok(_) => true,
@@ -2534,6 +2539,9 @@ async fn draw(
     page: Option<Page>,
     to_bottom: bool,
 ) {
+    // Unordered, a slow now-playing draw could finish before an earlier queue one and be overwritten.
+    let lock = board.drawing.get(guild_id);
+    let _drawing = lock.lock().await;
     board.refreshes.stop(guild_id);
     if !paint(board, ctx, config, guild_id, page, to_bottom).await {
         return;
@@ -2542,6 +2550,8 @@ async fn draw(
     let timer = tokio::spawn(async move {
         loop {
             tokio::time::sleep(REFRESH_EVERY).await;
+            let lock = timer_board.drawing.get(guild_id);
+            let _drawing = lock.lock().await;
             if !paint(&timer_board, &ctx, &config, guild_id, None, false).await {
                 break;
             }
