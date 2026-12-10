@@ -24,3 +24,4 @@ pub mod timing;
 pub mod transcriber;
 pub mod voice;
 pub mod wake;
+pub mod youtube;

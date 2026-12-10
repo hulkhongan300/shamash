@@ -1096,7 +1096,7 @@ async fn the_whole_path_picks_the_requested_recording() {
         let choice = find_video(
             &resolved,
             heard,
-            &YtDlpSearch,
+            &YoutubeSearch,
             8,
             DEFAULT_MATCH_THRESHOLD,
             &crate::timing::Timing::default(),

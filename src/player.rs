@@ -1289,7 +1289,7 @@ impl Player {
         let choice = search::find_video(
             &resolved,
             &request.query,
-            &search::YtDlpSearch,
+            &search::YoutubeSearch,
             config.search_candidates,
             config.match_threshold,
             timing,
@@ -1403,7 +1403,7 @@ impl Player {
     ) {
         match search::find_unverified(
             request,
-            &search::YtDlpSearch,
+            &search::YoutubeSearch,
             config.search_candidates,
             config.match_threshold,
             timing,
@@ -2052,7 +2052,7 @@ impl Player {
                 let choice = search::find_video(
                     &resolved,
                     &requested,
-                    &search::YtDlpSearch,
+                    &search::YoutubeSearch,
                     config.search_candidates,
                     0.0,
                     timing,
