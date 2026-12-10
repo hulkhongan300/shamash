@@ -2,7 +2,7 @@ use crate::config::{AsrEngine, Config};
 use crate::dashboard;
 use crate::direct::DirectTranscriber;
 use crate::parakeet::HandyTranscriber;
-use crate::player::Player;
+use crate::player::{Page, Player};
 use crate::resolve;
 use crate::state::{
     BigModelsKey, ConfigKey, HttpClientKey, ListenLock, ListenLockKey, PlayerKey, TranscriberKey,
@@ -341,12 +341,13 @@ impl Handler {
         };
 
         // A spoken chooser belongs to the voice channel; `/play` is checked by `ask_belongs_to`.
-        let on_offer = player.has_ask(guild_id);
-        let spoken = player.ask_is_spoken(guild_id);
+        let message = button.message.id;
+        let on_offer = player.has_ask(guild_id, message);
+        let spoken = player.ask_is_spoken(guild_id, message);
         let may_answer = if spoken {
             may_control(ctx, guild_id, button.user.id).await
         } else {
-            player.ask_belongs_to(guild_id, button.user.id)
+            player.ask_belongs_to(guild_id, message, button.user.id)
         };
         if let Some(text) = chooser_refusal(on_offer, spoken, may_answer) {
             tracing::info!(
@@ -356,7 +357,12 @@ impl Handler {
                 spoken,
                 "a song was chosen by someone who may not answer this question"
             );
+            // Expired, replaced or from before a restart: take it away so nobody presses it again.
+            let stale = (!on_offer).then_some(button.channel_id);
             answer_privately(ctx, button, text).await;
+            if let Some(channel_id) = stale {
+                drop_question(ctx, channel_id, message, guild_id).await;
+            }
             return;
         }
         if let Err(e) = button.defer(&ctx.http).await {
@@ -366,7 +372,10 @@ impl Handler {
 
         match asked {
             Asked::Song(index) => {
-                if let Err(e) = player.play_asked(ctx, &config, guild_id, index).await {
+                if let Err(e) = player
+                    .play_asked(ctx, &config, guild_id, message, index)
+                    .await
+                {
                     tracing::warn!(guild_id = %guild_id, index, error = %format!("{e:#}"), "could not play that song");
                     follow_up(ctx, &button, &format!("I couldn't play that song: {e:#}")).await;
                 } else {
@@ -374,12 +383,12 @@ impl Handler {
                 }
             }
             Asked::Next => {
-                if !player.next_page(ctx, guild_id).await {
+                if !player.next_page(ctx, guild_id, message).await {
                     follow_up(ctx, &button, NO_NEXT_PAGE).await;
                 }
             }
             Asked::Dismiss => {
-                player.dismiss_ask(guild_id);
+                player.dismiss_ask(guild_id, message);
                 drop_question(ctx, button.channel_id, button.message.id, guild_id).await;
             }
         }
@@ -684,30 +693,25 @@ impl Handler {
             refuse(ctx, button).await;
             return;
         }
+        let Some((config, player)) = ready(ctx).await else {
+            tracing::warn!("dashboard button pressed before the bot was ready");
+            return;
+        };
+        // Turned before the acknowledgement's round trip, which can reorder quick presses.
+        player.adopt_dashboard(
+            guild_id,
+            button.channel_id,
+            button.message.id,
+            turns_to(&press),
+        );
         if let Err(e) = button.defer(&ctx.http).await {
             tracing::warn!("failed to acknowledge a dashboard button: {e}");
             return;
         }
 
-        let config = {
-            let data = ctx.data.read().await;
-            data.get::<ConfigKey>().cloned()
-        };
-        let player = {
-            let data = ctx.data.read().await;
-            data.get::<PlayerKey>().cloned()
-        };
-        let (Some(config), Some(player)) = (config, player) else {
-            tracing::warn!("dashboard button pressed before the bot was ready");
-            return;
-        };
-        player.adopt_dashboard(guild_id, button.channel_id, button.message.id);
-
         let action = match press {
             Press::Action(action) => action,
-            Press::Pick(selected) => {
-                return player.pick_in_queue(ctx, &config, guild_id, selected).await;
-            }
+            Press::Pick(_) => return player.draw_dashboard(ctx, &config, guild_id).await,
             Press::Edit(edit, song) => {
                 return player.edit_queue(ctx, &config, guild_id, edit, song).await;
             }
@@ -731,8 +735,9 @@ impl Handler {
                 player.stop(ctx, &config, guild_id).await;
             }
             // Viewing pages needs no playback lock.
-            dashboard::ACTION_QUEUE => player.show_queue(ctx, &config, guild_id).await,
-            dashboard::ACTION_BACK => player.show_now_playing(ctx, &config, guild_id).await,
+            dashboard::ACTION_QUEUE | dashboard::ACTION_BACK => {
+                player.draw_dashboard(ctx, &config, guild_id).await
+            }
             dashboard::ACTION_REPEAT => {
                 let repeat = player.toggle_repeat(ctx, &config, guild_id).await;
                 tracing::info!(guild_id = %guild_id, repeat, "toggled repeat");
@@ -763,6 +768,23 @@ enum Press<'a> {
     Action(&'a str),
     Pick(Option<u64>),
     Edit(dashboard::Edit, u64),
+}
+
+/// The page a dashboard press turns to, or `None` to stay on the current one.
+fn turns_to(press: &Press) -> Option<Page> {
+    match press {
+        Press::Action(dashboard::ACTION_QUEUE) => Some(Page::Queue { selected: None }),
+        Press::Action(dashboard::ACTION_BACK) => Some(Page::NowPlaying),
+        Press::Action(_) => None,
+        Press::Pick(selected) => Some(Page::Queue {
+            selected: *selected,
+        }),
+        Press::Edit(dashboard::Edit::Remove, _) => Some(Page::Queue { selected: None }),
+        // Kept picked, so pressing up again moves it again; a song gone simply shows unpicked.
+        Press::Edit(dashboard::Edit::Shift(_), song) => Some(Page::Queue {
+            selected: Some(*song),
+        }),
+    }
 }
 
 /// What a press on a `/play` chooser means.

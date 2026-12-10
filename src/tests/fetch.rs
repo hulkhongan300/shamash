@@ -68,6 +68,29 @@ async fn a_stream_that_answers_is_the_one_that_plays() {
     );
 }
 
+/// The opening wait comes from `available_at`: none if absent or past, capped if far off.
+#[test]
+fn a_fresh_stream_waits_until_youtube_opens_it() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    let at = |offset: f64| serde_json::json!({"formats": [{"available_at": now + offset}, {}]});
+
+    assert_eq!(
+        opens_in(&serde_json::json!({"formats": [{}]})),
+        None,
+        "no gate reported"
+    );
+    assert_eq!(opens_in(&at(-10.0)), Some(Duration::ZERO), "already open");
+    let soon = opens_in(&at(4.0)).unwrap();
+    assert!(
+        soon > Duration::from_secs(3) && soon <= Duration::from_secs(4),
+        "{soon:?}"
+    );
+    assert_eq!(opens_in(&at(600.0)), Some(MAX_OPENING_WAIT), "capped");
+}
+
 /// An expired signed URL gets a 403; the song must still play from the file.
 #[tokio::test]
 async fn a_stream_the_server_refuses_falls_back_to_the_file() {
@@ -193,6 +216,24 @@ async fn a_file_is_played_as_it_is() {
         .expect("resolve"),
         Source::File(path)
     );
+}
+
+/// Surround and HE-AAC tracks outbid stereo AAC-LC on bitrate but don't decode.
+#[test]
+fn surround_and_he_aac_are_not_streamed() {
+    let format = |id: &str, acodec: &str, abr: f64, channels: u64| {
+        serde_json::json!({"format_id": id, "ext": "m4a", "acodec": acodec, "vcodec": "none",
+            "abr": abr, "audio_channels": channels, "filesize": 100,
+            "url": format!("https://video.example/{id}"), "http_headers": {}})
+    };
+    let json = serde_json::json!({"formats": [
+        format("258", "mp4a.40.2", 387.0, 6),
+        format("256", "mp4a.40.5", 195.0, 6),
+        format("140", "mp4a.40.2", 129.0, 2),
+        format("139", "mp4a.40.5", 48.0, 2),
+    ]});
+    let picked = pick_streamable(&json).expect("a decodable audio format");
+    assert_eq!(picked.url, "https://video.example/140", "stereo AAC-LC");
 }
 
 /// The streamed format must be decodable and keep its signed headers.
@@ -597,6 +638,8 @@ async fn a_real_youtube_stream_demuxes_without_being_fully_buffered() {
             .expect("extract the video");
         let stream = pick_streamable(&json)
             .unwrap_or_else(|| panic!("{url} offers nothing symphonia can decode"));
+        // As `fetch` does: a fresh URL 403s until YouTube opens it.
+        wait_until_open(&stream, opens_in(&json), &Timing::default()).await;
 
         let bytes = read_range(&stream).await.expect("read the stream");
         let mut probed = get_probe()
