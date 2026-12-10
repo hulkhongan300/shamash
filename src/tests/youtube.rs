@@ -13,6 +13,12 @@ fn audio(mime: &str, bitrate: u64) -> StreamingFormat {
 }
 
 #[test]
+fn the_connection_never_reads_dot_env() {
+    // innertube-rs loads `.env`, home of the Discord token, only when no cookie is given.
+    assert!(session_options().cookie.is_some());
+}
+
+#[test]
 fn a_running_time_is_read_as_seconds() {
     assert_eq!(seconds("3:54"), Some(234.0));
     assert_eq!(seconds("1:02:03"), Some(3723.0));

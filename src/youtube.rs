@@ -7,9 +7,10 @@
 use crate::fetch::Streamable;
 use crate::search::Candidate;
 use anyhow::Context;
+use innertube_rs::endpoints::{player, search};
 use innertube_rs::{
-    GetVideoInfoOptions, Innertube, SearchFilters, SearchResultItem, SearchTypeFilter,
-    SearchVideoItem, StreamingFormat,
+    GetVideoInfoOptions, SearchFilters, SearchResultItem, SearchTypeFilter, SearchVideoItem,
+    Session, SessionOptions, StreamingFormat,
 };
 use reqwest::header::HeaderMap;
 use std::time::Duration;
@@ -21,17 +22,29 @@ const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 /// The client whose audio URLs need no solving; see the module docs.
 const AUDIO_CLIENT: &str = "VISIONOS";
 
-/// The shared client, built on first use (~0.8 s); a failed build is retried on the next call.
-async fn client() -> anyhow::Result<&'static Innertube> {
-    static CLIENT: OnceCell<Innertube> = OnceCell::const_new();
+/// The shared connection, opened on first use (~0.2 s); a failed open is retried on the next call.
+///
+/// A bare `Session`, not `Innertube::new()`: that also downloads YouTube's player script and
+/// starts a JavaScript engine to unscramble URLs, which visionos URLs never need.
+async fn client() -> anyhow::Result<&'static Session> {
+    static CLIENT: OnceCell<Session> = OnceCell::const_new();
     CLIENT
         .get_or_try_init(|| async {
-            tokio::time::timeout(LOOKUP_TIMEOUT, Innertube::new())
+            tokio::time::timeout(LOOKUP_TIMEOUT, Session::create(session_options()))
                 .await
                 .context("innertube setup took too long")?
                 .context("innertube setup failed")
         })
         .await
+}
+
+/// Options for the connection. A cookie, even empty, stops innertube-rs from reading `.env`
+/// (which holds the Discord token) into the environment in search of one.
+fn session_options() -> SessionOptions {
+    SessionOptions {
+        cookie: Some(String::new()),
+        ..Default::default()
+    }
 }
 
 /// The first `count` videos YouTube finds for `query`, within `budget`.
@@ -42,12 +55,7 @@ pub async fn search(query: &str, count: usize, budget: Duration) -> anyhow::Resu
         ..Default::default()
     };
     let found = tokio::time::timeout(budget, async {
-        anyhow::Ok(
-            client()
-                .await?
-                .search_with_filters(query, Some(&filters), None)
-                .await?,
-        )
+        anyhow::Ok(search::search_with_filters(client().await?, query, Some(&filters), None).await?)
     })
     .await
     .map_err(|_| anyhow::anyhow!("innertube search for '{query}' took longer than {budget:?}"))?
@@ -99,18 +107,21 @@ pub async fn streamable(video_id: &str) -> anyhow::Result<Streamable> {
         ..Default::default()
     };
     let info = tokio::time::timeout(LOOKUP_TIMEOUT, async {
+        // No signature timestamp: it only matters for scrambled URLs, which visionos never sends.
         anyhow::Ok(
-            client()
-                .await?
-                .get_basic_info(video_id, Some(&options))
-                .await?,
+            player::fetch_player_response_with_options(
+                client().await?,
+                video_id,
+                None,
+                Some(&options),
+            )
+            .await?,
         )
     })
     .await
     .map_err(|_| anyhow::anyhow!("innertube took longer than {LOOKUP_TIMEOUT:?}"))??;
 
     let formats = info
-        .player_response
         .streaming_data
         .map(|data| data.adaptive_formats)
         .unwrap_or_default();
