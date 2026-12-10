@@ -2,7 +2,7 @@
 //!
 //! Songbird's `YoutubeDl` forces Opus, which Symphonia 0.5 cannot decode, so we
 //! pick AAC/MP4 ourselves and stream it while caching in the background; download
-//! and transcode is the fallback. One file per video id, so tracks never overwrite
+//! and transcode is the fallback. The URL comes from [`crate::youtube`], or yt-dlp when that fails. One file per video id, so tracks never overwrite
 //! each other and a cached file can be reused.
 
 use crate::queue::Source;
@@ -68,19 +68,9 @@ pub async fn fetch(
         return Ok(Source::File(cached));
     }
 
-    let stream = match extract(url, timing).await {
-        Ok(json) => match pick_streamable(&json) {
-            Some(stream) => {
-                wait_until_open(&stream, opens_in(&json), timing).await;
-                Some(stream)
-            }
-            None => None,
-        },
-        // No extraction just means the download path.
-        Err(e) => {
-            tracing::debug!("could not extract {url}, so it will be downloaded: {e:#}");
-            None
-        }
+    let stream = match innertube(video_id, timing).await {
+        Some(stream) => Some(stream),
+        None => extracted(url, timing).await,
     };
     let Some(stream) = stream else {
         let path = download_to_cache(url, dir, &stem, in_use, timing).await?;
@@ -93,6 +83,42 @@ pub async fn fetch(
         cache: dir.join(format!("{stem}.{}", stream.ext)),
         length: stream.length,
     })
+}
+
+/// The stream via innertube-rs in ~0.1 s; `None` sends the caller to yt-dlp.
+async fn innertube(video_id: &str, timing: &Timing) -> Option<Streamable> {
+    if video_id.is_empty() {
+        return None;
+    }
+    let started = std::time::Instant::now();
+    match crate::youtube::streamable(video_id).await {
+        Ok(stream) => {
+            timing.record("fetch.innertube", started.elapsed());
+            Some(stream)
+        }
+        Err(e) => {
+            tracing::info!("innertube has no stream for {video_id}, so yt-dlp extracts: {e:#}");
+            None
+        }
+    }
+}
+
+/// The stream via a yt-dlp extraction, once it opens; `None` means the download path.
+async fn extracted(url: &str, timing: &Timing) -> Option<Streamable> {
+    match extract(url, timing).await {
+        Ok(json) => match pick_streamable(&json) {
+            Some(stream) => {
+                wait_until_open(&stream, opens_in(&json), timing).await;
+                Some(stream)
+            }
+            None => None,
+        },
+        // No extraction just means the download path.
+        Err(e) => {
+            tracing::debug!("could not extract {url}, so it will be downloaded: {e:#}");
+            None
+        }
+    }
 }
 
 /// What one extraction found for a video.

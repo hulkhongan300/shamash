@@ -463,7 +463,7 @@ pub fn pick(candidates: &[Candidate], target: &Target, threshold: f64) -> Choice
     }
 }
 
-/// Bound on a yt-dlp search; `Player::play` holds the guild's ordering meanwhile, so a hang blocks skip/stop.
+/// Bound on one YouTube search; `Player::play` holds the guild's ordering meanwhile, so a hang blocks skip/stop.
 const YOUTUBE_SEARCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Searches YouTube via `yt-dlp` and returns the raw candidates.
@@ -509,12 +509,17 @@ pub trait VideoSearch: Send + Sync {
     async fn candidates(&self, query: &str, count: usize) -> anyhow::Result<Vec<Candidate>>;
 }
 
-/// The real search, through yt-dlp.
-pub struct YtDlpSearch;
+/// The real search: innertube-rs, or yt-dlp when it fails or finds nothing.
+pub struct YoutubeSearch;
 
 #[async_trait::async_trait]
-impl VideoSearch for YtDlpSearch {
+impl VideoSearch for YoutubeSearch {
     async fn candidates(&self, query: &str, count: usize) -> anyhow::Result<Vec<Candidate>> {
+        match crate::youtube::search(query, count, YOUTUBE_SEARCH_TIMEOUT).await {
+            Ok(found) if !found.is_empty() => return Ok(found),
+            Ok(_) => tracing::warn!("innertube found nothing for '{query}', so yt-dlp searches"),
+            Err(e) => tracing::warn!("{e:#}, so yt-dlp searches"),
+        }
         youtube_candidates(query, count).await
     }
 }

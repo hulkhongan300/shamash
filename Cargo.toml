@@ -53,6 +53,10 @@ tokio = { version = "1.53.1", features = ["full"] }
 # where a Whisper decode costs ~17 s. Building it needs the Vulkan SDK headers
 # and `glslc` for the compute shaders; drop the feature to fall back to CPU.
 transcribe-cpp = { version = "0.2.4", features = ["vulkan"] }
+# YouTube search and audio URLs in-process, as the visionos client: ~0.5 s and
+# ~0.1 s against yt-dlp's ~1.2 s and ~3 s, and its URLs need no JS challenge or
+# opening wait. yt-dlp stays the fallback for both and the download path.
+innertube-rs = "0.14.1"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
 rphonetic = "3"
