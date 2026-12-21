@@ -200,6 +200,33 @@ async fn a_stream_that_stalls_falls_back_to_the_file() {
     assert_eq!(resolved, Source::File(cache), "the file is what plays");
 }
 
+/// A refused stream with nothing on disk plays yt-dlp's fresh stream, not a download. Needs network and yt-dlp (`--ignored`).
+#[tokio::test]
+#[ignore = "needs network and yt-dlp"]
+async fn a_refused_stream_plays_a_fresh_extraction() {
+    let dead = serve(Some(serves("403 Forbidden", b""))).await;
+    let dir = std::env::temp_dir().join("shamash-fresh-stream-test");
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    tokio::fs::create_dir_all(&dir).await.expect("create dir");
+    let resolved = resolve(
+        &Source::Stream {
+            url: dead.clone(),
+            headers: HeaderMap::new(),
+            length: 1000,
+            cache: dir.join("wJGcwEv7838.m4a"),
+        },
+        "https://youtu.be/wJGcwEv7838",
+        &[],
+        &Timing::default(),
+    )
+    .await
+    .expect("resolve");
+    let Source::Stream { url, .. } = resolved else {
+        panic!("expected a fresh stream, got {resolved:?}");
+    };
+    assert_ne!(url, dead);
+}
+
 /// A song that is already on disk never asks YouTube anything.
 #[tokio::test]
 async fn a_file_is_played_as_it_is() {

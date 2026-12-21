@@ -450,11 +450,15 @@ pub fn pick(candidates: &[Candidate], target: &Target, threshold: f64) -> Choice
     }
 }
 
-/// Bound on one YouTube search; `Player::play` holds the guild's ordering meanwhile, so a hang blocks skip/stop.
+/// Bound on one whole YouTube search, fallback included; the guild's later requests wait behind it.
 const YOUTUBE_SEARCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Searches YouTube with yt-dlp; not `music.youtube.com`, whose flat search drops duration, channel and views.
-pub async fn youtube_candidates(query: &str, count: usize) -> anyhow::Result<Vec<Candidate>> {
+pub async fn youtube_candidates(
+    query: &str,
+    count: usize,
+    budget: std::time::Duration,
+) -> anyhow::Result<Vec<Candidate>> {
     anyhow::ensure!(count > 0, "need at least one search candidate");
 
     // `kill_on_drop` so a timeout does not leave yt-dlp running.
@@ -466,13 +470,9 @@ pub async fn youtube_candidates(query: &str, count: usize) -> anyhow::Result<Vec
         .arg(format!("ytsearch{count}:{query}"))
         .stdin(std::process::Stdio::null());
 
-    let output = tokio::time::timeout(YOUTUBE_SEARCH_TIMEOUT, command.output())
+    let output = tokio::time::timeout(budget, command.output())
         .await
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "yt-dlp search for '{query}' took longer than {YOUTUBE_SEARCH_TIMEOUT:?}"
-            )
-        })?
+        .map_err(|_| anyhow::anyhow!("yt-dlp search for '{query}' took longer than {budget:?}"))?
         .context("failed to run yt-dlp; is it installed and on PATH?")?;
 
     anyhow::ensure!(
@@ -500,12 +500,19 @@ pub struct YoutubeSearch;
 #[async_trait::async_trait]
 impl VideoSearch for YoutubeSearch {
     async fn candidates(&self, query: &str, count: usize) -> anyhow::Result<Vec<Candidate>> {
-        match crate::youtube::search(query, count, YOUTUBE_SEARCH_TIMEOUT).await {
+        let started = std::time::Instant::now();
+        // Half for innertube, so yt-dlp always has the other half or more.
+        match crate::youtube::search(query, count, YOUTUBE_SEARCH_TIMEOUT / 2).await {
             Ok(found) if !found.is_empty() => return Ok(found),
             Ok(_) => tracing::warn!("innertube found nothing for '{query}', so yt-dlp searches"),
             Err(e) => tracing::warn!("{e:#}, so yt-dlp searches"),
         }
-        youtube_candidates(query, count).await
+        youtube_candidates(
+            query,
+            count,
+            YOUTUBE_SEARCH_TIMEOUT.saturating_sub(started.elapsed()),
+        )
+        .await
     }
 }
 

@@ -47,6 +47,12 @@ fn a_non_numeric_optional_channel_id_is_rejected() {
     assert!(parse_optional_id(Some("not-a-channel".to_string())).is_err());
 }
 
+/// Serenity panics on channel 0, so it must fail at startup instead.
+#[test]
+fn a_zero_channel_id_is_rejected() {
+    assert!(parse_optional_id(Some("0".to_string())).is_err());
+}
+
 /// A typo must not become a silent `false` here.
 #[test]
 fn a_malformed_boolean_is_an_error_rather_than_a_default() {

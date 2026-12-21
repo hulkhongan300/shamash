@@ -570,6 +570,25 @@ fn an_armed_request_drops_a_repeated_wake_word_and_play() {
     assert!(p.armed_request("groovy").is_none());
 }
 
+/// After a bare "groovy play", the request may be asked for again in any of the usual ways.
+#[test]
+fn an_armed_request_drops_an_ask_a_verb_or_a_misheard_wake_word() {
+    let p = parser();
+    for heard in [
+        "could you play dracula",
+        "put on dracula",
+        "please play dracula",
+        "groovy, could you put on dracula",
+        "Ruby, play Dracula.",
+    ] {
+        assert_eq!(
+            p.armed_request(heard).map(|r| r.query).as_deref(),
+            Some("dracula"),
+            "{heard:?}"
+        );
+    }
+}
+
 fn album_of(spoken: &str) -> Option<String> {
     let request = parser().command(spoken).ok()?;
     album_request(&request).map(|album| album.query)

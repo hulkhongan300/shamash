@@ -755,16 +755,22 @@ impl Catalog {
                 .map(|query| self.ask_one(guarded, query, deadline)),
         )
         .await;
-        answers.into_iter().flatten().collect()
+        record(&guarded.guard, &answers).await;
+        answers
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .flatten()
+            .collect()
     }
 
-    /// Runs one query, or reports nothing for it.
+    /// Runs one query; `None` if it was never sent.
     async fn ask_one(
         &self,
         guarded: &Guarded,
         query: &CatalogQuery,
         deadline: tokio::time::Instant,
-    ) -> Vec<CatalogTrack> {
+    ) -> Option<Result<Vec<CatalogTrack>, ProviderError>> {
         let text = query.text();
         guarded_call(
             guarded,
@@ -783,32 +789,46 @@ impl Catalog {
             if guarded.guard.is_open().await {
                 return Vec::new();
             }
-            guarded_call(
+            let answer = guarded_call(
                 guarded,
                 "albums",
                 query,
                 deadline,
                 guarded.provider.albums(query),
             )
-            .await
+            .await;
+            record(&guarded.guard, std::slice::from_ref(&answer)).await;
+            answer.and_then(Result::ok).unwrap_or_default()
         }))
         .await;
         answers.into_iter().flatten().collect()
     }
 }
 
-/// One provider call under its rate limit and budget, feeding the breaker; any failure is just no results.
+/// Feeds the breaker once per request, so queries failing together count as one failure.
+async fn record<T>(guard: &Guard, answers: &[Option<Result<Vec<T>, ProviderError>>]) {
+    let sent: Vec<Result<(), ProviderError>> = answers
+        .iter()
+        .flatten()
+        .map(|answer| answer.as_ref().map(|_| ()).map_err(|e| *e))
+        .collect();
+    if let Some(outcome) = sent.iter().find(|outcome| outcome.is_ok()).or(sent.first()) {
+        guard.record(*outcome).await;
+    }
+}
+
+/// One provider call under its rate limit and budget; `None` if it was never sent.
 async fn guarded_call<T>(
     guarded: &Guarded,
     kind: &str,
     query: &str,
     deadline: tokio::time::Instant,
     call: impl std::future::Future<Output = Result<Vec<T>, ProviderError>>,
-) -> Vec<T> {
+) -> Option<Result<Vec<T>, ProviderError>> {
     let provider = guarded.provider.name();
     if deadline <= TokioInstant::now() {
         tracing::debug!(provider, "out of catalog budget; skipping this query");
-        return Vec::new();
+        return None;
     }
     if !guarded.guard.take(deadline).await {
         tracing::debug!(
@@ -816,13 +836,12 @@ async fn guarded_call<T>(
             kind,
             "no rate-limit token before the deadline; skipping this query"
         );
-        return Vec::new();
+        return None;
     }
 
     let started = TokioInstant::now();
-    match timeout_at(deadline, call).await {
+    Some(match timeout_at(deadline, call).await {
         Ok(Ok(found)) => {
-            guarded.guard.record(Ok(())).await;
             tracing::debug!(
                 provider,
                 kind,
@@ -831,10 +850,9 @@ async fn guarded_call<T>(
                 took_ms = started.elapsed().as_millis() as u64,
                 "catalog answered"
             );
-            found
+            Ok(found)
         }
         Ok(Err(e)) => {
-            guarded.guard.record(Err(e)).await;
             tracing::warn!(
                 provider,
                 kind,
@@ -842,19 +860,18 @@ async fn guarded_call<T>(
                 problem = %e,
                 "this provider had nothing; carrying on with the others"
             );
-            Vec::new()
+            Err(e)
         }
         Err(_) => {
-            guarded.guard.record(Err(ProviderError::Unavailable)).await;
             tracing::debug!(
                 provider,
                 kind,
                 query,
                 "the catalog budget ran out before this answer arrived"
             );
-            Vec::new()
+            Err(ProviderError::Unavailable)
         }
-    }
+    })
 }
 
 /// How many queries one provider is asked per request.

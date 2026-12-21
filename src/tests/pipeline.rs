@@ -30,6 +30,14 @@ fn an_armed_utterance_is_the_request_without_a_wake_word() {
     assert_eq!(r.artist.as_deref(), Some("tame impala"));
 }
 
+#[test]
+fn an_armed_control_is_a_control_not_a_song() {
+    assert_eq!(
+        understand(&parser(), "Groovy, stop.", true),
+        Understood::Control(Control::Stop)
+    );
+}
+
 /// Things said in conversation that used to be taken as requests.
 #[test]
 fn conversation_is_not_a_request() {

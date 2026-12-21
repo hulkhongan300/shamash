@@ -2471,9 +2471,9 @@ async fn start_track(
         }
     };
 
-    // Cache while playing so a repeat is instant; detached since nobody waits on it.
-    if let Some(stream) = fetch::Streamable::of(&song.source) {
-        let Source::Stream { cache, .. } = &song.source else {
+    // Cache what plays so a repeat is instant; detached since nobody waits on it.
+    if let Some(stream) = fetch::Streamable::of(&source) {
+        let Source::Stream { cache, .. } = &source else {
             unreachable!("a stream always carries a cache path")
         };
         let (cache, watch_url) = (cache.clone(), song.url.clone());

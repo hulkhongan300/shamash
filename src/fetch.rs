@@ -304,7 +304,7 @@ fn whole_stream(length: u64) -> String {
     format!("bytes=0-{}", length.saturating_sub(1))
 }
 
-/// Plays the stream if its URL still serves (it may have expired or stall), else the file.
+/// Plays the stream if its URL still serves, else a file on disk, else a fresh yt-dlp stream, else a download.
 pub async fn resolve(
     source: &Source,
     watch_url: &str,
@@ -320,6 +320,21 @@ pub async fn resolve(
 
     if stream_usable(&stream, timing).await {
         return Ok(source.clone());
+    }
+    if let Some(there) = existing_at(cache).await {
+        return Ok(Source::File(there));
+    }
+    // Innertube's URL or an expired one: a fresh extraction streams in seconds, a download takes ten.
+    if let Some(fresh) = extracted(watch_url, timing).await
+        && stream_usable(&fresh, timing).await
+    {
+        tracing::info!("the stream for {watch_url} is unusable, so yt-dlp's is played instead");
+        return Ok(Source::Stream {
+            cache: cache.with_extension(&fresh.ext),
+            url: fresh.url,
+            headers: fresh.headers,
+            length: fresh.length,
+        });
     }
     tracing::info!("the stream for {watch_url} is unusable, so the file is used instead");
     let path = save(&stream, cache, watch_url, in_use, timing).await?;

@@ -414,6 +414,41 @@ async fn a_provider_that_never_answers_times_out_instead_of_hanging() {
     assert!(hits.is_empty());
 }
 
+/// One slow lookup times out all its queries at once; that is one failure, not enough to open the breaker.
+#[tokio::test(start_paused = true)]
+async fn one_slow_lookup_does_not_turn_the_catalog_off() {
+    struct SlowOnce(Arc<std::sync::atomic::AtomicBool>);
+    #[async_trait]
+    impl CatalogProvider for SlowOnce {
+        fn name(&self) -> &'static str {
+            "slow-once"
+        }
+        fn rate(&self) -> Rate {
+            Rate::new(10.0, 10.0)
+        }
+        async fn search(&self, _q: &CatalogQuery) -> Result<Vec<CatalogTrack>, ProviderError> {
+            if self.0.load(std::sync::atomic::Ordering::Relaxed) {
+                std::future::pending::<()>().await;
+            }
+            Ok(vec![track("Tame Impala", "Dracula", Some(205.0))])
+        }
+    }
+    let slow = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let catalog = Catalog::with_budget(vec![Box::new(SlowOnce(slow.clone()))], 1_000);
+    let target = target(Some("dracula"), Some("tame impala"));
+    assert!(catalog.plan(&target).len() >= BREAKER_FAILURES as usize);
+    assert!(
+        catalog.hits(&target).await.is_empty(),
+        "the slow lookup ran out of budget"
+    );
+    slow.store(false, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(
+        catalog.hits(&target).await.len(),
+        1,
+        "the next lookup is still asked"
+    );
+}
+
 /// Three failures open the breaker; recovery is half-open (one probe).
 #[tokio::test]
 async fn the_breaker_opens_after_repeated_failures_and_half_opens_afterwards() {
