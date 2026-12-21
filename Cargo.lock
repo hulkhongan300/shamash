@@ -772,9 +772,9 @@ checksum = "1aaf95b3e5c8f23aa320147307562d361db0ae0d51242340f558153b4eb2439b"
 
 [[package]]
 name = "earshot"
-version = "1.2.2"
+version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "afea66474c4036a7e5fa4b072a3b0a09cd0b01f00134da3115d76b7cc5899f03"
+checksum = "0e25fc3bc3dc392046ff3341d3501200d669860a6c0904d3a55c663a8294f405"
 
 [[package]]
 name = "ecdsa"
@@ -3141,14 +3141,13 @@ dependencies = [
 
 [[package]]
 name = "rphonetic"
-version = "3.1.0"
+version = "4.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a5908062cb5f4bef7e5b4492ec0704f04d65914a876a854096f64fe4fb2bc270"
+checksum = "5f8632050275809dcc316f27207b2170307037be3794ba7f615b230dc942bfbe"
 dependencies = [
  "document-features",
  "either",
  "enum-iterator",
- "lazy_static",
  "nom",
  "regex",
  "serde",
@@ -4487,24 +4486,31 @@ dependencies = [
 
 [[package]]
 name = "transcribe-cpp"
-version = "0.2.4"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8afa3f82415ece32f944e0d5ad347716c7e86d41ee8727ad8143afb080a6a60c"
+checksum = "ed958c9cb5e615db6d234747d45c02d20dafd7f61a67a89fde9c4cba4523ebba"
 dependencies = [
  "log",
  "thiserror 2.0.21",
  "transcribe-cpp-sys",
+ "transcribe-cpp-types",
 ]
 
 [[package]]
 name = "transcribe-cpp-sys"
-version = "0.2.4"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c6946c7bf90046fc51e5bc25373a4f6270ca10fdcf4f35b1174075e43c535b5"
+checksum = "7f20aca77f01e07a7080ee850286b03518e65514b7478348287d2c7a7c69473e"
 dependencies = [
  "cmake",
  "serde_json",
 ]
+
+[[package]]
+name = "transcribe-cpp-types"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e7f97482b15eaef61f3233de7ddbf6b0fcef437e87df2f714408c4b79112d91"
 
 [[package]]
 name = "transpose"
