@@ -1,15 +1,4 @@
-//! What people say to each other in the voice channel, which must not wake the
-//! bot, next to what they say to it, which must.
-//!
-//! Every sentence in [`CONVERSATION`] once woke the bot, or would with the
-//! shipped wake words: with "bot" as a wake word, "but" matched it, and a
-//! sentence that opened with "but" ("but I think we should go now") was
-//! searched for as a song. Both the gate, which plays the tone and lowers the
-//! music, and the grammar, which decides there is a request, are checked,
-//! because a false wake that only plays the tone is still the bot butting in.
-//!
-//! These run against [`DEFAULT_WAKE_WORDS`], so a change to the defaults has
-//! to keep them passing too.
+//! Chatter that must not wake the bot, next to requests that must, against [`DEFAULT_WAKE_WORDS`], for both the gate and the grammar.
 
 use shamash::config::DEFAULT_WAKE_WORDS;
 use shamash::parser::CommandParser;
@@ -117,8 +106,7 @@ fn groovy_play_on_its_own_waits_for_the_request() {
     }
 }
 
-/// The troubleshooting guide's example of a false wake: no "play" after
-/// "groovy", so neither the gate nor the grammar takes it.
+/// No "play" after "groovy", so neither the gate nor the grammar takes it.
 #[test]
 fn the_documented_false_wake_is_not_a_request() {
     let said = "I mean the whole set was groovy, man.";

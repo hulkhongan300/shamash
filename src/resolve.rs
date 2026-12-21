@@ -1,6 +1,4 @@
-//! Resolves a spoken request against YouTube Music's catalogue for a canonical song before any video search.
-//!
-//! Uploader titles are not a song list; the catalog gives the real spelling, running time and video id.
+//! Resolves a spoken request to a canonical song through YouTube Music's catalog, before any video search.
 
 use crate::matcher;
 use crate::parser::PlayRequest;
@@ -282,9 +280,7 @@ pub trait CatalogProvider: Send + Sync {
     }
 }
 
-/// YouTube Music's songs search: a catalog that is also the audio source, so hits need no upload search.
-///
-/// Needs no account; `key` is the public InnerTube web client key and grants nothing.
+/// YouTube Music's song search, whose hits are also the audio source; needs no account.
 pub struct YtMusic {
     client: reqwest::Client,
 }
@@ -292,9 +288,7 @@ pub struct YtMusic {
 /// The InnerTube search endpoint for music.youtube.com.
 const YTMUSIC_ENDPOINT: &str = "https://music.youtube.com/youtubei/v1/search";
 
-/// The web client key, which is public and grants nothing.
-///
-/// shortcut: hardcoded key and client version go stale (400 -> `Unavailable`); bump them when songs come back empty.
+/// shortcut: the public web key and client version go stale (400 -> `Unavailable`); bump them when songs come back empty.
 const YTMUSIC_KEY: &str = "AIzaSyC9XL3ZjWddXya6X74dJoCTL-WEYFDNX30";
 const YTMUSIC_CLIENT: &str = "WEB_REMIX";
 const YTMUSIC_CLIENT_VERSION: &str = "1.20240101.00.00";
@@ -689,12 +683,7 @@ impl Catalog {
         ))
     }
 
-    /// Up to four free-text queries, in order of worth (each costs quota):
-    ///
-    /// 1. the whole phrase, which finds unknown songs and survives a mangled artist;
-    /// 2. `"<title> <artist>"` for up to two readings, since " by " is often inside titles;
-    /// 3. the artist alone, which rescues a misheard title;
-    /// 4. the title alone, when no artist was named.
+    /// Up to four queries, best first: the whole phrase, title with artist, the artist alone, the title alone.
     pub fn plan(&self, target: &Target) -> Vec<CatalogQuery> {
         let mut queries: Vec<CatalogQuery> = Vec::new();
         let push = |query: CatalogQuery, queries: &mut Vec<CatalogQuery>| {

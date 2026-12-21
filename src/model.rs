@@ -2,8 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-/// Whisper large-v3-turbo Q8_0: promptable, so it spells artist names best
-/// (~1 s on GPU, ~17 s on CPU, hence the `vulkan` feature).
+/// Whisper large-v3-turbo Q8_0: promptable, so it spells artist names best.
 pub const DEFAULT_MODEL_ID: &str =
     "handy-computer/whisper-large-v3-turbo-gguf/whisper-large-v3-turbo-Q8_0.gguf";
 

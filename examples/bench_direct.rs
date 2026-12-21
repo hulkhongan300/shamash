@@ -1,10 +1,4 @@
-//! Times the in-process transcribe.cpp engine on a WAV file.
-//!
-//!     cargo run --release --example bench_direct -- recording.wav [model]
-//!
-//! The point is the "load" line versus the "run" lines: the load happens once
-//! at startup, and every run after it is inference only. That split is the
-//! whole reason this engine is faster than the Handy subprocess.
+//! Times transcribe.cpp's model load and runs on a WAV: `cargo run --release --example bench_direct -- recording.wav [model]`.
 
 use anyhow::Context;
 use shamash::direct::DirectTranscriber;
@@ -38,11 +32,7 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Reads 16-bit little-endian samples, skipping the header.
-///
-/// Only handles what `ffmpeg` and a recorder produce, which is the whole
-/// purpose here: a benchmark tool that rejects its own test files is worse
-/// than one that assumes 16 kHz mono.
+/// Reads 16-bit little-endian samples after the header; assumes 16 kHz mono, as ffmpeg makes them.
 fn read_pcm_s16le(bytes: &[u8]) -> anyhow::Result<Vec<f32>> {
     let data_start = find_data_chunk(bytes).context("no data chunk in WAV")?;
     let (samples, _) = bytes[data_start..].as_chunks::<2>();

@@ -59,8 +59,7 @@ fn tone(frequency: f32, amplitude: f32) -> Vec<f32> {
         .collect()
 }
 
-/// 20 ms of speech-like audio (fundamental + formant) that oscillates around zero.
-/// A constant frame would hide mean-square vs RMS bugs.
+/// 20 ms of speech-like audio around zero; a constant frame would hide mean-square vs RMS bugs.
 fn raw_speech_frame() -> Vec<f32> {
     let fundamental = tone(180.0, 1.0);
     let formant = tone(900.0, 0.6);

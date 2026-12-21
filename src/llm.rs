@@ -1,6 +1,4 @@
-//! Optional LLM stage that guesses the real names in a misheard transcript
-//! ("hoolig bts" -> "Hooligan by BTS"), which the catalog cannot rescue.
-//! Off by default (costs a round trip); set `LLM_ENDPOINT` to enable.
+//! Optional LLM guess at the real names in a misheard transcript; off unless `LLM_ENDPOINT` is set.
 
 use anyhow::Context as _;
 use serde::{Deserialize, Serialize};

@@ -1,9 +1,4 @@
-//! Listening: one wake gate per speaker, and the larger model it wakes.
-//!
-//! A small model checks a rolling window for the wake word mid-utterance; the
-//! **whole** utterance, quiet frames included, then goes to the larger model so
-//! words said in the same breath aren't lost. "groovy play" alone arms the
-//! speaker, so their next utterance is the request; see [`Armed`].
+//! Listening: a small model checks for the wake word, then the whole utterance goes to the larger model.
 
 use crate::config::AsrEngine;
 use crate::direct::DirectTranscriber;
@@ -82,7 +77,7 @@ impl Armed {
             .is_some_and(|deadline| Instant::now() < *deadline)
     }
 
-    /// Consumes the arming, returning whether it was still live.
+    /// Consumes the arming if still live; an expired one stays for [`Armed::expire`] to undo.
     pub fn take(&self, ssrc: Ssrc) -> bool {
         let mut all = self.lock();
         let live = all
@@ -253,10 +248,7 @@ fn tail(audio: &[f32], len: usize) -> Vec<f32> {
     audio[audio.len().saturating_sub(len)..].to_vec()
 }
 
-/// Consumes ticks until the channel closes, calling `on_heard` for each event.
-///
-/// While `locked()`, speech is dropped unless the small model hears "<wake word> unlock".
-/// `on_heard` must not block.
+/// Consumes ticks until the channel closes; while `locked()`, only "<wake word> unlock" gets through. `on_heard` must not block.
 pub async fn run_wake_gate(
     mut gate: WakeGate,
     mut rx: UnboundedReceiver<Tick>,

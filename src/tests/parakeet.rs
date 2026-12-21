@@ -47,8 +47,7 @@ fn the_json_line_is_found_even_after_log_output() {
     let _ = &transcriber;
 }
 
-/// `--transcribe-file` has no `--language`, so a model needing one returns
-/// empty text silently (Canary and Nemotron did).
+/// `--transcribe-file` has no `--language`, so a model needing one returns empty text silently.
 #[test]
 fn the_default_model_does_not_need_a_language_hint() {
     assert!(

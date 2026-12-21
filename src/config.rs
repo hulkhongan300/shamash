@@ -33,7 +33,7 @@ fn parse_bool(name: &str, raw: &str) -> anyhow::Result<bool> {
 /// How many YouTube results a request is scored against.
 pub const DEFAULT_SEARCH_CANDIDATES: usize = 8;
 
-/// Lowest score played without asking; measured (README's Dracula: right 124, wrong 101).
+/// Lowest score played without asking.
 pub const DEFAULT_MATCH_THRESHOLD: f64 = 90.0;
 
 /// Wake-word model when `WAKE_MODEL` is unset; small because it runs continuously.

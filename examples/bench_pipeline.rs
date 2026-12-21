@@ -1,48 +1,19 @@
-//! Measures the yt-dlp side of the music pipeline, so the extractor arguments
-//! are chosen on numbers instead of folklore.
-//!
-//!     cargo run --release --example bench_pipeline
-//!     cargo run --release --example bench_pipeline -- --runs 5 --videos id,id
-//!
-//! Three questions, three sections of output:
-//!
-//! 1. **Extraction** — `--dump-single-json --no-playlist` per candidate set of
-//!    extractor arguments. This is what decides `player_client` and
-//!    `--no-check-formats`.
-//! 2. **Download** — the old `yt-dlp --format ...` download against the new
-//!    "download the format URL directly" path, on the *same* extracted format,
-//!    so the only difference measured is who moves the bytes.
-//! 3. **Cache** — extraction with a throwaway `--cache-dir` against the
-//!    persistent one, which is what `--cache-dir` is for.
-//!
-//! Every number is a median over `--runs` (default 3), because a single
-//! extraction is one to two seconds and the median is what a spoken command
-//! actually feels.
+//! Times yt-dlp extraction, download and cache variants, median of `--runs`: `cargo run --release --example bench_pipeline`.
 
 use anyhow::{Context, bail};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// Videos used when the caller names none.
-///
-/// Three of them: a normal music video, a long one, and one that has been
-/// around long enough that some extractor clients no longer serve it cleanly.
-/// A benchmark over one video flatters whichever client got lucky.
+/// A normal video, a long one, and an old one some clients no longer serve cleanly.
 const DEFAULT_VIDEOS: [&str; 3] = ["wJGcwEv7838", "aqz-KE-bpKQ", "dQw4w9WgXcQ"];
 
-/// The selector [`shamash::fetch::DECODABLE_FORMAT`] uses, kept here so the
-/// benchmark exercises the same preference order the bot does.
+/// The selector [`shamash::fetch::DECODABLE_FORMAT`] uses, so this tests the bot's preference order.
 const DECODABLE_FORMAT: &str = "bestaudio[acodec^=mp4a][vcodec=none]/\
      bestaudio[ext=m4a]/\
      bestaudio[acodec!=opus][vcodec=none]";
 
 /// The extractor-argument sets under test, against the default as baseline.
-///
-/// `--no-check-formats` skips yt-dlp's HEAD/GET probe of every stream before
-/// it picks one; that probe is pure latency here because the download only ever
-/// touches the chosen format anyway. The `player_client` values are the ones
-/// YouTube serves audio to without a login.
 fn variants() -> Vec<(&'static str, Vec<String>)> {
     let client = |c: &str| {
         vec![
@@ -198,9 +169,7 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The browser User-Agent YouTube's own player sends. Media URLs are signed
-/// against a client, and a direct GET that announces `yt-dlp` is the request
-/// that gets a 403.
+/// A browser User-Agent: a direct GET that announces `yt-dlp` gets a 403.
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
                   (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -214,8 +183,7 @@ fn version() {
     }
 }
 
-/// The persistent cache dir the bot uses, created so the cold/warm comparison
-/// measures a directory that exists rather than one yt-dlp has to make.
+/// The bot's persistent cache dir, created so the cold/warm comparison doesn't time making it.
 fn cache_dir() -> PathBuf {
     let dir = std::env::var_os("YTDLP_CACHE_DIR")
         .map(PathBuf::from)
@@ -234,10 +202,7 @@ fn timed(f: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<Duration> {
     Ok(started.elapsed())
 }
 
-/// The median, or `None` when there were no successful samples.
-///
-/// `None` rather than a panic: a failed download is a result this benchmark
-/// exists to report, not a crash that hides the rows around it.
+/// The median, or `None` without successful samples, so a failure is reported rather than a panic.
 fn median(times: &[Duration]) -> Option<Duration> {
     if times.is_empty() {
         return None;
@@ -259,10 +224,7 @@ fn fmt(d: Option<Duration>) -> String {
     }
 }
 
-/// Runs one extraction and returns how long it took plus its JSON.
-///
-/// Timed around the process, not around parsing, because parsing is the same
-/// microseconds either way and the subprocess is the entire cost.
+/// Runs one extraction and returns how long the subprocess took, plus its JSON.
 fn time_extract(
     dir: &PathBuf,
     video: &str,
@@ -285,8 +247,7 @@ fn time_extract(
         "yt-dlp failed: {}",
         String::from_utf8_lossy(&output.stderr).trim()
     );
-    // The first run only warms the cache; the timed run is the second, because
-    // section 3 measures the cold cost on its own.
+    // The first run only warms the cache; section 3 measures the cold cost.
     let _ = serde_json::from_slice::<serde_json::Value>(&output.stdout);
     let started = Instant::now();
     let output = std::process::Command::new("yt-dlp")
@@ -308,9 +269,7 @@ fn time_extract(
     ))
 }
 
-/// The audio format the bot would pick, by the same preference order as
-/// [`DECODABLE_FORMAT`]: AAC in MP4 first, then any m4a, then anything that is
-/// not Opus. Ties go to the larger bitrate, which is what `bestaudio` does.
+/// The audio format the bot would pick: AAC in MP4, then m4a, then anything but Opus; ties to the higher bitrate.
 fn choose_format(json: &serde_json::Value) -> Option<Picked> {
     let formats = json.get("formats")?.as_array()?;
     let rank = |f: &serde_json::Value| -> Option<u8> {
@@ -392,11 +351,7 @@ fn download_with_ytdlp(dir: &Path, video: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The path the bot would take after the rewrite: GET the chosen format's URL
-/// with the headers the extractor recorded for it.
-///
-/// `rt` because the rest of this benchmark is blocking (it times subprocesses
-/// with `Instant`), and reqwest has no blocking client without another feature.
+/// GETs the chosen format's URL with the extractor's headers, on a runtime since the rest is blocking.
 fn download_direct(
     rt: &tokio::runtime::Runtime,
     http: &reqwest::Client,

@@ -1,7 +1,4 @@
-//! Chooses which YouTube video to play for a spoken request.
-//!
-//! The query is built from a catalog match (see [`crate::resolve`]), and results are ranked
-//! mainly by running time, which no uploader can misreport, rather than by views.
+//! Chooses which YouTube video to play, ranked mainly by running time, which no uploader can misreport.
 
 use crate::library;
 use crate::matcher;
@@ -55,9 +52,7 @@ const LYRIC_MARKERS: [&str; 2] = ["lyric video", "lyrics"];
 /// Max length gap still counted as the same recording (edits, silence at either end).
 pub const DURATION_TOLERANCE_SECS: f64 = 4.0;
 
-/// Title words costing [`PENALTY`] unless the request used them (asked-for "live" stays live).
-///
-/// Single words match whole, so "mix" skips "remix"; "lyric" also covers "lyrics".
+/// Title words costing [`PENALTY`] unless the request used them.
 const PENALTY_MARKERS: [&str; 13] = [
     "cover",
     "live",
@@ -151,9 +146,7 @@ impl Candidate {
         }
     }
 
-    /// Whether this is worth ranking against `target`.
-    ///
-    /// Markers are judged against the request, so asking for "live" keeps live recordings.
+    /// Whether this is worth ranking against `target`; markers the request used don't count against it.
     fn is_song_for(&self, target: &Target) -> bool {
         let plausible_length = match self.duration {
             Some(duration) => (MIN_DURATION_SECS..=MAX_DURATION_SECS).contains(&duration),
@@ -181,9 +174,7 @@ impl Candidate {
             .to_ascii_lowercase()
     }
 
-    /// How audio-like the title claims to be: 3 audio, 2 lyric video, 1 ordinary, 0 MV/visualizer.
-    ///
-    /// Title-based because a flat search reports no stream details.
+    /// How audio-like the title claims to be: 3 audio, 2 lyric video, 1 ordinary, 0 MV or visualizer.
     fn media_rank(&self) -> u8 {
         let title = self.title_lowercase();
         if VIDEO_MARKERS.iter().any(|m| title.contains(m)) {
@@ -213,8 +204,7 @@ fn squashed(text: &str) -> String {
     matcher::normalize(text).replace(' ', "")
 }
 
-/// Phrases match by substring, words whole ("mix" skips "remix", "live" skips "delivery");
-/// words over 4 chars also match extensions ("lyric" -> "lyrics").
+/// Phrases match by substring, words whole ("mix" skips "remix"); words over 4 chars also match extensions.
 fn contains_marker(haystack: &str, needle: &str) -> bool {
     if needle.contains(' ') {
         return haystack.contains(needle);
@@ -279,10 +269,7 @@ impl Target {
     }
 }
 
-/// The bar for a request the catalog could not resolve, in points.
-///
-/// Not a fraction of the default: without a length the max is ~125, not ~190.
-/// It only orders the chooser; an unverified result is never autoplayed.
+/// The bar for a request the catalog could not resolve; it only orders the chooser, never autoplays.
 const UNRESOLVED_MATCH_THRESHOLD: f64 = 20.0;
 
 /// A candidate's score, broken down so it can be logged and tuned.
@@ -457,7 +444,7 @@ pub fn pick(candidates: &[Candidate], target: &Target, threshold: f64) -> Choice
         ranked,
         confident,
         threshold,
-        // Filled in by `choose_match`, which knows the request and catalog match.
+        // Filled in by [`find_video`], which knows the catalog match.
         resolved: None,
         requested: target.requested.clone(),
     }
@@ -466,9 +453,7 @@ pub fn pick(candidates: &[Candidate], target: &Target, threshold: f64) -> Choice
 /// Bound on one YouTube search; `Player::play` holds the guild's ordering meanwhile, so a hang blocks skip/stop.
 const YOUTUBE_SEARCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Searches YouTube via `yt-dlp` and returns the raw candidates.
-///
-/// `--flat-playlist` keeps it to ~1 s. Not `music.youtube.com`: its flat search nulls duration, channel and views.
+/// Searches YouTube with yt-dlp; not `music.youtube.com`, whose flat search drops duration, channel and views.
 pub async fn youtube_candidates(query: &str, count: usize) -> anyhow::Result<Vec<Candidate>> {
     anyhow::ensure!(count > 0, "need at least one search candidate");
 
@@ -581,9 +566,7 @@ fn most_played_same_title<'a>(options: &[&'a resolve::Hit]) -> Option<&'a resolv
     Some(best)
 }
 
-/// Whether `winner` is at least 3x more popular than any other artist's rival (`AMBIGUOUS_POLICY=popular`).
-///
-/// Off by default: popularity is a guess about which one the listener meant.
+/// Whether `winner` is at least 3x as popular as any other artist's rival (`AMBIGUOUS_POLICY=popular`, off by default).
 pub fn popular_beats_a_rival(winner: &CatalogTrack, rivals: &[CatalogTrack]) -> bool {
     let Some(top) = winner.popularity else {
         return false;
@@ -600,10 +583,7 @@ pub fn popular_beats_a_rival(winner: &CatalogTrack, rivals: &[CatalogTrack]) -> 
     top >= best_rival.saturating_mul(3)
 }
 
-/// Turns a spoken request into a song, a question, or nothing. Never fails.
-///
-/// `rewrite` is scored by the same matcher, so it cannot bypass verification.
-/// The caller checks [`remembered`] first.
+/// Turns a spoken request into a song, a question, or nothing; the caller checks [`remembered`] first.
 pub async fn resolve_request(
     request: &PlayRequest,
     catalog: &resolve::Catalog,
@@ -748,9 +728,7 @@ fn decide(verdict: &matcher::Verdict<'_, resolve::Hit>) -> Resolved {
     }
 }
 
-/// Finds the upload to play for a catalog track, and ranks the alternatives.
-///
-/// Confident only if the best upload clears the threshold: the catalog proved the song, not the recording.
+/// Finds the upload to play for a catalog track; confident only if the best upload clears the threshold.
 pub async fn find_video(
     resolved: &Resolved,
     requested: &str,

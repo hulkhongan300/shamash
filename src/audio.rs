@@ -46,9 +46,7 @@ impl Resampler {
     }
 }
 
-/// Root-mean-square level of one frame, in 0.0..=1.0.
-///
-/// True RMS, not mean square: gating on mean square misses ordinary speech.
+/// Root-mean-square level of one frame, 0.0..=1.0; true RMS, as mean square misses ordinary speech.
 #[must_use]
 pub fn rms(frame: &[f32]) -> f32 {
     if frame.is_empty() {

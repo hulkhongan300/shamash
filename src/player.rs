@@ -326,8 +326,7 @@ impl Offer {
 struct Asks(Arc<Mutex<HashMap<GuildId, Ask>>>);
 
 impl Asks {
-    /// Stores a turned page only if its question is still the open one, so a page
-    /// turning while the question is answered or replaced can't bring it back.
+    /// Stores a turned page only if its question is still the open one.
     fn set(&self, guild_id: GuildId, ask: Ask) {
         let mut asks = self.lock();
         if asks
@@ -531,8 +530,7 @@ impl PlaylistQueued {
 /// What adding a downloaded song to the queue did.
 #[derive(Debug, PartialEq)]
 enum Commit {
-    /// Queued. `starting` says whether nothing was playing, in which case
-    /// playback begins now rather than when the queue reaches it.
+    /// Queued; `starting` when nothing was playing, so playback begins now.
     Played { starting: bool },
     /// Stopped while this was downloading.
     Cancelled,
@@ -710,8 +708,7 @@ impl Generations {
 }
 
 impl Coordination {
-    /// Claims one request for `guild_id`; hold the guard and pass the number to [`Self::commit`].
-    /// Read after locking, so a Stop while waiting still counts.
+    /// Claims one request for `guild_id`; the number is read after locking, so a Stop while waiting counts.
     async fn begin(&self, guild_id: GuildId) -> (OwnedMutexGuard<()>, u64) {
         let order = self.order.get(guild_id);
         let guard = order.lock_owned().await;
@@ -1236,7 +1233,6 @@ impl Player {
     }
 
     /// Turns a spoken request into a queued song, without touching Discord.
-    /// Only [`Coordination::commit`] takes the playback lock, so downloads never block Skip.
     async fn resolve_and_queue(
         &self,
         config: &Config,
@@ -1487,8 +1483,7 @@ impl Player {
         Some(paused)
     }
 
-    /// Stops playback and clears the queue.
-    /// Cancels before locking, so an in-flight download drops itself instead of committing.
+    /// Stops playback and clears the queue; cancels first, so an in-flight download drops itself.
     pub async fn stop(&self, ctx: &SerenityContext, config: &Config, guild_id: GuildId) {
         self.coordination.cancel(guild_id);
         let lock = self.coordination.busy(guild_id);
@@ -1502,8 +1497,7 @@ impl Player {
         self.draw_dashboard(ctx, config, guild_id).await;
     }
 
-    /// Wrong song: forgets the phrase, skips, and asks again for the same words.
-    /// Returns false when the song wasn't chosen by the memory (a stale press).
+    /// Wrong song: forgets the phrase, skips, and asks again; false on a stale press.
     pub async fn wrong_song(
         &self,
         ctx: &SerenityContext,
@@ -1610,8 +1604,7 @@ impl Player {
         }
     }
 
-    /// Lets a stopped song count against a remembered phrase (skipped within
-    /// [`crate::library::KEPT_SECS`] twice and it is forgotten); only picks teach the memory.
+    /// Lets a quickly stopped song count against its remembered phrase; only picks teach the memory.
     fn learn_from_stopped(&self, guild_id: GuildId, stopped: Option<&Queued>) {
         let (Some(stopped), Some(library)) = (stopped, self.library.as_deref()) else {
             return;
@@ -1717,8 +1710,7 @@ impl Player {
         });
     }
 
-    /// Adopts a pressed dashboard, since ids are lost on restart, and turns to `page` if given.
-    /// Call it as the press arrives: every later draw shows the newest press's page, in press order.
+    /// Adopts a pressed dashboard (ids are lost on restart); call it as the press arrives, so pages follow press order.
     pub fn adopt_dashboard(
         &self,
         guild_id: GuildId,
@@ -1745,8 +1737,7 @@ impl Player {
         draw(&self.board(), ctx, config, guild_id, true).await;
     }
 
-    /// Sticky mode: after someone posts in the dashboard's channel, moves it back down
-    /// once the channel has been quiet for [`STICKY_QUIET`], so a burst reposts once.
+    /// Sticky mode: moves the dashboard back down once its channel has been quiet for [`STICKY_QUIET`].
     pub fn message_posted(
         &self,
         ctx: &SerenityContext,
@@ -1763,8 +1754,7 @@ impl Player {
         });
     }
 
-    /// Removes or moves waiting song `id` and redraws; by id, so a stale pick touches nothing else.
-    /// The page (with the moved song kept picked) was set by [`Self::adopt_dashboard`].
+    /// Removes or moves waiting song `id` (by id, so a stale pick touches nothing else) and redraws.
     pub async fn edit_queue(
         &self,
         ctx: &SerenityContext,
@@ -2148,9 +2138,7 @@ impl Player {
         tracks
     }
 
-    /// Queues every track of a playlist or album for `/play <link>`.
-    ///
-    /// The first is queued before returning, the rest in the background until Stop or a full queue.
+    /// Queues every track of a playlist or album: the first before returning, the rest in the background.
     pub async fn play_playlist(
         self: &Arc<Self>,
         ctx: &SerenityContext,
@@ -2356,8 +2344,7 @@ impl Player {
         }
     }
 
-    /// The guild's outstanding search, if `message` is it: a press on an older chooser
-    /// must not answer the newer one with the same button number.
+    /// The guild's open search if `message` is it, so a press on an older chooser can't answer the newer one.
     fn ask_for(&self, guild_id: GuildId, message: MessageId) -> Option<Ask> {
         self.asks.get(guild_id, message)
     }
@@ -2417,9 +2404,7 @@ impl EventHandler for Ended {
     }
 }
 
-/// [`start_track`], moving past songs that cannot start, so a dead one never
-/// stays "current" with nothing playing and every later request queued behind it.
-/// Returns the handle, the advance that ended up playing, and the titles skipped.
+/// [`start_track`], moving past songs that cannot start, so a dead one never wedges the queue.
 async fn start_playable(
     manager: &Songbird,
     guild_id: GuildId,
@@ -2450,10 +2435,7 @@ async fn start_playable(
     }
 }
 
-/// Stops the playing song and starts the next, caching its audio as it plays.
-///
-/// Returns `None` when the queue is dry, the bot left, or the fetch failed. The old
-/// file is left for `fetch::prune`; locks with `await` since `blocking_lock` panics here.
+/// Stops the playing song and starts the next, caching its audio as it plays; `None` if it can't.
 async fn start_track(
     manager: &Songbird,
     guild_id: GuildId,
@@ -2560,11 +2542,7 @@ impl EventHandler for FirstAudio {
     }
 }
 
-/// Draws the dashboard and keeps its progress bar moving.
-///
-/// `page` None keeps the current page; `to_bottom` reposts it if buried (see [`paint`]).
-/// Any timer is stopped first so it can't paint stale state; a new one starts only
-/// for a moving bar, and only edits so it never pings the channel.
+/// Draws the dashboard and keeps its progress bar moving; `to_bottom` reposts it if buried.
 async fn draw(
     board: &Board,
     ctx: &SerenityContext,
@@ -2593,10 +2571,7 @@ async fn draw(
     board.refreshes.set(guild_id, timer.abort_handle());
 }
 
-/// Draws a guild's dashboard once; returns whether its bar is worth refreshing.
-///
-/// `to_bottom` (a song started or was added) reposts it when other messages came after
-/// it; anything else only edits, since a repost pings the channel and moves the buttons.
+/// Draws the dashboard once and returns whether its bar is worth refreshing; only `to_bottom` reposts, as a repost pings.
 async fn paint(
     board: &Board,
     ctx: &SerenityContext,
@@ -2643,6 +2618,7 @@ async fn paint(
                 return false;
             }
         }
+        // The page stays the registry's: writing back the one read before this await would undo a press.
         Some(message_id) => match channel
             .edit_message(&ctx.http, message_id, view.clone().into_edit())
             .await
@@ -2669,8 +2645,7 @@ async fn paint(
     worth_refreshing(page, position.is_some(), paused)
 }
 
-/// Whether anything was posted after the dashboard; one API call. On error it says no,
-/// so a missing permission falls back to a plain edit.
+/// Whether anything was posted after the dashboard; says no on error, so a missing permission just edits.
 async fn is_buried(ctx: &SerenityContext, channel: ChannelId, message_id: MessageId) -> bool {
     channel
         .messages(&ctx.http, GetMessages::new().after(message_id).limit(1))
@@ -2678,9 +2653,7 @@ async fn is_buried(ctx: &SerenityContext, channel: ChannelId, message_id: Messag
         .is_ok_and(|after| !after.is_empty())
 }
 
-/// Posts the dashboard anew at the bottom, then deletes the old one. Sent first so
-/// there is always one; always deleted, or pressing the old one adopts it back and
-/// two dashboards fight. Returns false if the new one could not be posted.
+/// Posts the dashboard anew, then deletes the old one so two never fight; false if the post failed.
 async fn repost(
     ctx: &SerenityContext,
     dashboards: &Dashboards,

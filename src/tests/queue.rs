@@ -135,6 +135,7 @@ fn a_stopped_song_does_not_come_back_when_it_reports_ending() {
     );
 }
 
+/// Otherwise the next request queues behind them and nothing plays.
 #[test]
 fn stopping_empties_the_queue() {
     let queue = Queue::default();
@@ -441,8 +442,7 @@ fn a_moved_song_keeps_its_id() {
     assert_eq!(id_of(&queue, "c"), c);
 }
 
-/// A song that cannot start must leave "current", or the dashboard shows it
-/// playing in silence and every later request queues behind it forever.
+/// A song that cannot start must leave "current", or later requests queue behind it forever.
 #[test]
 fn a_song_that_fails_to_start_is_skipped_and_not_repeated() {
     let queue = Queue::default();
