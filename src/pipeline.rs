@@ -28,7 +28,7 @@ pub enum Understood {
 
 /// Parses the larger model's transcript; `armed` means it follows a bare wake word.
 pub fn understand(parser: &CommandParser, transcript: &str, armed: bool) -> Understood {
-    if armed {
+    if armed && parser.control(transcript).is_none() {
         return match parser.armed_request(transcript) {
             Some(request) => Understood::Request(request),
             None => Understood::Nothing(Some(ParseMiss::EmptyRequest)),

@@ -1148,7 +1148,9 @@ async fn ranks_a_live_search_against_the_catalog() {
         vec![205.0],
         "dracula tame impala",
     );
-    let entries = youtube_candidates(&target.search_query(), 8).await.unwrap();
+    let entries = youtube_candidates(&target.search_query(), 8, YOUTUBE_SEARCH_TIMEOUT)
+        .await
+        .unwrap();
     println!("searched: {}", target.search_query());
     let choice = pick(&entries, &target, DEFAULT_MATCH_THRESHOLD);
     for scored in &choice.ranked {

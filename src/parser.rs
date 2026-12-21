@@ -13,7 +13,7 @@ pub struct PlayRequest {
     pub splits: Vec<(String, String)>,
 }
 
-/// The verb a rewriter or an armed speaker may repeat before the request.
+/// The verb a rewriter may repeat before the request.
 const PLAY_VERB: &str = "play";
 
 /// Polite openers allowed between the wake word and the verb: "groovy, could you play".
@@ -344,15 +344,16 @@ impl CommandParser {
         build_request(&words[start..].join(" ")).ok_or(ParseMiss::EmptyRequest)
     }
 
-    /// The request after "groovy play" and a pause; a repeated wake word or "play" is dropped.
+    /// The request after "groovy play" and a pause; a repeated wake word, ask or verb is dropped.
     pub fn armed_request(&self, transcript: &str) -> Option<PlayRequest> {
+        if let Ok(request) = self.command(transcript) {
+            return Some(request);
+        }
         let text = normalize(transcript);
         let words: Vec<&str> = text.split(' ').filter(|w| !w.is_empty()).collect();
-        let skip = words
-            .iter()
-            .take_while(|w| self.is_wake_word(w) || **w == PLAY_VERB)
-            .count();
-        build_request(&words[skip..].join(" "))
+        let skip = words.iter().take_while(|w| self.is_wake_word(w)).count();
+        let rest = &words[skip..];
+        build_request(&after_verb(rest).unwrap_or(rest).join(" "))
     }
 
     /// Builds a request from text spoken after a "play" that was already heard.

@@ -146,7 +146,8 @@ kilobytes instead of the whole file. On a ten-song cold benchmark the median
 went from about 2.2 s to about 1.8 s.
 
 The stream URL is signed and expires. If YouTube answers 403, or nothing
-arrives within 2.5 s, the song is downloaded and played from the cache instead.
+arrives within 2.5 s, yt-dlp fetches a fresh stream URL. If that one fails too,
+the song is downloaded and played from the cache.
 
 Each song is cached under its video id in `$XDG_CACHE_HOME/shamash/` (by
 default `~/.cache/shamash/`). The newest few downloads are kept, so a repeated

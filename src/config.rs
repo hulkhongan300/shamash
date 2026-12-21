@@ -149,10 +149,12 @@ fn library_path(value: Option<String>) -> Option<std::path::PathBuf> {
 impl Config {
     pub fn from_env() -> anyhow::Result<Self> {
         let discord_token = required("DISCORD_TOKEN")?;
+        // Nonzero, as serenity's `ChannelId::new` panics on 0.
         let voice_channel_id = required("VOICE_CHANNEL_ID")?
             .trim()
-            .parse()
-            .context("VOICE_CHANNEL_ID must be a channel id (a number)")?;
+            .parse::<std::num::NonZeroU64>()
+            .context("VOICE_CHANNEL_ID must be a channel id (a nonzero number)")?
+            .get();
         let asr_engine = match std::env::var("ASR_ENGINE") {
             Ok(value) => AsrEngine::parse(&value)?,
             Err(_) => AsrEngine::Direct,
@@ -253,7 +255,7 @@ fn parse_optional_id(value: Option<String>) -> anyhow::Result<Option<u64>> {
     value
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
-        .map(|value| value.parse::<u64>())
+        .map(|value| value.parse::<std::num::NonZeroU64>().map(|id| id.get()))
         .transpose()
         .map_err(Into::into)
 }
