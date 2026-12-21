@@ -41,8 +41,7 @@ impl TypeMapKey for BigModelsKey {
     type Value = Arc<BigModels>;
 }
 
-/// Guilds with listening switched off by `/lock` or "groovy lock": playback continues and
-/// speech is dropped, except "groovy unlock". In memory only.
+/// Guilds with listening off by `/lock` or "groovy lock": speech is dropped except "groovy unlock".
 #[derive(Debug, Clone, Default)]
 pub struct ListenLock(Arc<std::sync::Mutex<std::collections::HashSet<GuildId>>>);
 

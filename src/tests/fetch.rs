@@ -618,8 +618,7 @@ async fn fetched_file(video_id: &str, url: &str, dir: &Path) -> PathBuf {
     }
 }
 
-/// Plays a real format URL unseekably, as playback does: a trailing `moov` atom
-/// only fails against the real thing.
+/// Plays a real format URL without seeking, as playback does: a trailing `moov` atom only fails for real.
 #[tokio::test]
 #[ignore = "needs network; run serially, YouTube refuses concurrent extractions"]
 async fn a_real_youtube_stream_demuxes_without_being_fully_buffered() {

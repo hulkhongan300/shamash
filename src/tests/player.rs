@@ -9,7 +9,9 @@ fn a_redraw_keeps_the_page_the_dashboard_is_on() {
     assert_eq!(dashboards.page(guild), Page::NowPlaying);
 
     let queue = Page::Queue { selected: Some(3) };
-    dashboards.set(guild, ChannelId::new(1), MessageId::new(2), queue);
+    dashboards.adopt(guild, ChannelId::new(1), MessageId::new(2), Some(queue));
+    // A draw posting a new message records only that.
+    dashboards.adopt(guild, ChannelId::new(1), MessageId::new(3), None);
     assert_eq!(dashboards.page(guild), queue, "and the song picked in it");
 
     // After a deleted message, the next post starts on now-playing.
@@ -122,8 +124,7 @@ async fn a_new_refresh_timer_stops_the_old_one() {
     assert!(other.await.unwrap_err().is_cancelled());
 }
 
-/// Regression: `play` held the playback lock through the download, freezing Skip and Stop.
-/// Tested on `Coordination` alone, since the bug is only about which lock is held when.
+/// Regression: a request held the playback lock through its download, freezing Skip and Stop.
 #[tokio::test]
 async fn a_request_in_flight_does_not_hold_the_playback_lock() {
     let guild = GuildId::new(7);
@@ -549,9 +550,7 @@ fn u16_at(wav: &[u8], offset: usize) -> u16 {
         .unwrap()
 }
 
-/// The tone must survive songbird's probe.
-///
-/// Songbird pulls symphonia without format features; our direct dependency is what makes it decode.
+/// The tone must survive songbird's probe, which only decodes because of our direct symphonia dependency.
 #[test]
 fn songbird_can_probe_and_decode_the_tone() {
     use symphonia::core::codecs::DecoderOptions;
@@ -657,8 +656,7 @@ fn beep_fades_in_and_out_instead_of_clicking() {
     assert!(last < peak / 4, "ends at {last}, peak {peak}");
 }
 
-/// The tone's frequency from its zero crossings, over the middle 80% (skipping fades)
-/// and ignoring exact zeros, which i16 rounding creates and would double-count.
+/// The tone's frequency from zero crossings over the middle 80%, ignoring exact zeros.
 fn frequency_of(wav: &[u8]) -> f32 {
     let samples: Vec<i16> = wav[44..]
         .as_chunks::<2>()

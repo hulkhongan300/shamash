@@ -1,8 +1,4 @@
-//! Cuts one speaker's audio into utterances.
-//!
-//! A neural VAD ([`earshot`]) finds the start and end, and every sample in
-//! between is kept (plus a lead-in): the old RMS gate spliced out quiet
-//! consonants and pauses, which glued words together for the model.
+//! Cuts one speaker's audio into utterances with a neural VAD, keeping every sample in between.
 
 use std::collections::VecDeque;
 
@@ -32,7 +28,7 @@ const MAX_SAMPLES: usize = SAMPLE_RATE * 15;
 /// Utterances with fewer voiced frames (96 ms) are dropped.
 const MIN_VOICED_FRAMES: usize = 6;
 
-/// Scores a frame as voice (1.0) or not (0.0); a trait so tests can fake it.
+/// Scores how likely a frame is voice, 0.0..=1.0; a trait so tests can fake it.
 pub trait VoiceDetector: Send {
     fn score(&mut self, frame: &[f32]) -> f32;
     fn reset(&mut self);

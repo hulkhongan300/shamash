@@ -1,8 +1,4 @@
-//! YouTube through innertube-rs, in the bot's own process: search, and one video's audio URL.
-//!
-//! The audio is asked for as the `visionos` client, whose URLs are direct (no JS challenge,
-//! no cipher) and serve at once, so there is no opening 403 to wait out. Every caller falls
-//! back to yt-dlp when this fails, since YouTube changes its API without notice.
+//! YouTube through innertube-rs as the `visionos` client, whose audio URLs need no cipher; callers fall back to yt-dlp.
 
 use crate::fetch::Streamable;
 use crate::search::Candidate;
@@ -22,10 +18,7 @@ const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 /// The client whose audio URLs need no solving; see the module docs.
 const AUDIO_CLIENT: &str = "VISIONOS";
 
-/// The shared connection, opened on first use (~0.2 s); a failed open is retried on the next call.
-///
-/// A bare `Session`, not `Innertube::new()`: that also downloads YouTube's player script and
-/// starts a JavaScript engine to unscramble URLs, which visionos URLs never need.
+/// The shared connection, opened on first use and retried if that failed; a bare `Session`, as visionos needs no player script.
 async fn client() -> anyhow::Result<&'static Session> {
     static CLIENT: OnceCell<Session> = OnceCell::const_new();
     CLIENT
@@ -38,11 +31,12 @@ async fn client() -> anyhow::Result<&'static Session> {
         .await
 }
 
-/// Options for the connection. A cookie, even empty, stops innertube-rs from reading `.env`
-/// (which holds the Discord token) into the environment in search of one.
+/// A cookie, even empty, stops innertube-rs from reading `.env`, which holds the Discord token.
 fn session_options() -> SessionOptions {
     SessionOptions {
         cookie: Some(String::new()),
+        // Otherwise a failed setup returns a session that serves nothing, kept until restart.
+        fail_fast: Some(true),
         ..Default::default()
     }
 }
@@ -133,10 +127,7 @@ pub async fn streamable(video_id: &str) -> anyhow::Result<Streamable> {
     })
 }
 
-/// The highest-bitrate AAC-LC stereo format with a direct URL and a size.
-///
-/// Narrower than `fetch::pick_streamable`: Symphonia fails on HE-AAC (40.5) and surround, and
-/// anything else is left to yt-dlp. The default audio track only, so a dubbed video plays as uploaded.
+/// The best AAC-LC stereo format with a direct URL and a size; Symphonia fails on HE-AAC and surround.
 pub fn pick(formats: &[StreamingFormat]) -> Option<Streamable> {
     formats
         .iter()

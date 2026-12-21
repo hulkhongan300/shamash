@@ -1,18 +1,4 @@
-//! Offline rehearsal of the listening pipeline.
-//!
-//!     cargo run --release --example transcribe -- path/to/recording.wav
-//!
-//! Feeds a WAV (16-bit PCM, mono or stereo, any sample rate) through the real
-//! [`WakeGate`] rather than a copy of it: resampled to 16 kHz and fed in 20 ms
-//! ticks as Discord delivers it, with the real voice detector cutting it into
-//! utterances and the small model checking each for the wake word. Every
-//! utterance the gate hands over is transcribed by the larger model and run
-//! through the same grammar the bot uses, including the case where the wake
-//! word was said on its own and the request follows in the next utterance.
-//!
-//! Models come from the same settings as the bot: `WAKE_MODEL` for the small
-//! one, `REQUEST_MODEL` for the large, `WAKE_WORDS` for what counts as a wake
-//! word, `ASR_LANGUAGE` and `ASR_PROMPT`.
+//! Runs a WAV through the real wake gate, models and grammar, offline: `cargo run --release --example transcribe -- recording.wav`.
 
 use anyhow::Context;
 use shamash::audio::{Resampler, rms};
@@ -34,9 +20,7 @@ fn main() -> anyhow::Result<()> {
         .context("usage: transcribe <recording.wav>")?;
     let _ = dotenvy::dotenv();
 
-    // Config::from_env insists on the Discord settings so a typo in one is still
-    // reported here. The harness never connects, so placeholders are enough.
-    // SAFETY: single-threaded at this point; nothing else reads the environment.
+    // SAFETY: single-threaded here; placeholders, since `Config::from_env` requires the Discord settings and this never connects.
     unsafe {
         std::env::set_var(
             "DISCORD_TOKEN",
@@ -171,9 +155,7 @@ fn build(
     ))
 }
 
-/// Reads a RIFF/WAVE file and returns f32 samples plus the file's sample rate.
-///
-/// Supports PCM (format 1) at 16-bit, mono or stereo.
+/// Reads a 16-bit PCM WAV, mono or stereo, as f32 samples plus its sample rate.
 fn load_wav(path: &Path) -> anyhow::Result<(Vec<f32>, u32)> {
     let bytes = std::fs::read(path).context("failed to read wav file")?;
     let bytes = &bytes[..];

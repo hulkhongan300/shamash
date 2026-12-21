@@ -1,10 +1,4 @@
-//! What the bot has learned, on disk, so a repeated phrase skips the network.
-//!
-//! - **Aliases:** [`phrase_key`] → song, written only when a listener picks
-//!   from the chooser (a tolerated guess is not a request).
-//! - **History:** every song a guild played, matched via [`crate::matcher`].
-//!
-//! Text only: no audio, no user ids. Writes are atomic and debounced.
+//! What the bot learned, on disk: phrase aliases (from chooser picks only) and each guild's history; text only, no user ids.
 
 use crate::matcher;
 use crate::resolve::{CatalogTrack, Hit};
@@ -13,9 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// How many aliases are kept.
-///
-/// ponytail: ~a few months of daily use; only bounds file growth.
+/// shortcut: sized for a few months of daily use; it only bounds file growth.
 pub const MAX_ALIASES: usize = 2_000;
 
 /// How many history rows are kept, across every guild.
@@ -345,8 +337,7 @@ fn numbers(key: &str) -> Vec<&str> {
         .collect()
 }
 
-/// Which alias `said` means: exact phrase, else an unambiguous title, else a
-/// close phrase with the same numbers.
+/// Which alias `said` means: exact phrase, else an unambiguous title, else a close phrase with the same numbers.
 fn find_alias(aliases: &[Alias], said: &str) -> Option<usize> {
     if said.is_empty() {
         return None;

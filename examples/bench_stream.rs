@@ -1,25 +1,4 @@
-//! Time to first audio, streaming against downloading, over ten songs.
-//!
-//!     cargo run --release --example bench_stream
-//!     cargo run --release --example bench_stream -- --videos id,id,...
-//!
-//! One question, measured twice on the same ten videos:
-//!
-//! * **before** — one yt-dlp download, then decode. What the bot did until the
-//!   audio stopped being fetched before it played.
-//! * **after** — one yt-dlp extraction, then the format URL played as it
-//!   arrives, through the same fallback the bot uses: if the URL will not
-//!   serve, the download happens instead and the song is reported as `file`.
-//!
-//! "First audio" is not the whole download finishing. It is the first audio
-//! packet the decoder can hand the mixer, which for a stream is a few kilobytes
-//! behind the front of the response rather than the last one. Both paths are
-//! measured the same way -- through symphonia, to the first decoded sample, over
-//! a source that cannot seek -- so the numbers are comparable and neither is
-//! flattered by stopping earlier than the other.
-//!
-//! Cold only: each video is fetched into an empty cache, so this is what a
-//! listener hears the first time they ask for a song.
+//! Time to first decoded audio, stream against download, cold, over ten songs: `cargo run --release --example bench_stream`.
 
 use anyhow::{Context, bail};
 use shamash::fetch;
@@ -31,11 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use symphonia::core::io::MediaSource;
 
-/// The ten videos, chosen to look like a playlist rather than a best case.
-///
-/// The first three are the ones the other benchmarks use; the rest are ordinary
-/// songs of ordinary length, because streaming's advantage shrinks as the track
-/// gets longer relative to its start-up -- a ten-second clip flatters it.
+/// Ordinary songs of ordinary length, as a short clip flatters streaming.
 const DEFAULT_VIDEOS: [&str; 10] = [
     "wJGcwEv7838",
     "aqz-KE-bpKQ",
@@ -168,12 +143,7 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Runs the real fetch, then decodes until there is audio to play.
-///
-/// `watch_url` is `Some` on the streaming path, and is what makes this the
-/// production path rather than a shorter one: the stream's URL is checked for
-/// 403 and for a stall first, exactly as playback does, and a song that fails
-/// that check is measured on the download path instead.
+/// Runs the real fetch and decodes to the first audio; `watch_url` checks the stream as playback does.
 async fn measure<F>(fetch: F, watch_url: Option<&str>) -> anyhow::Result<Measured>
 where
     F: std::future::Future<Output = anyhow::Result<Source>>,
@@ -215,12 +185,7 @@ where
     }
 }
 
-/// The bytes behind the first audio packet of a stream.
-///
-/// Reads the format URL as the player does: through symphonia, over a source
-/// that cannot seek. Whether an MP4 can be demuxed at all while it arrives is
-/// exactly whether the demuxer finds its sample tables before the audio it is
-/// demuxing, so a source that could seek would answer a different question.
+/// The bytes behind a stream's first audio packet, read through symphonia without seeking, as the player does.
 async fn stream_first_audio(
     url: &str,
     headers: &reqwest::header::HeaderMap,
@@ -246,8 +211,7 @@ async fn stream_first_audio(
         .await?;
     anyhow::ensure!(response.status().is_success(), "{}", response.status());
 
-    // Symphonia's reader is synchronous and this response is not, so the decode
-    // runs where blocking is allowed and each read parks the runtime.
+    // Symphonia's reader is synchronous, so the decode runs where blocking is allowed.
     let consumed = Arc::new(AtomicU64::new(0));
     let counter = Arc::clone(&consumed);
     tokio::task::block_in_place(move || {
@@ -262,8 +226,7 @@ async fn stream_first_audio(
         let track = probed.format.default_track().context("no audio track")?;
         let mut decoder = get_codecs().make(&track.codec_params, &Default::default())?;
 
-        // Symphonia 0.5's reader yields a packet per call and ends by failing,
-        // so the loop is over the decode rather than over an iterator.
+        // Symphonia 0.5 yields a packet per call and ends by failing, so this loops over the decode.
         loop {
             let packet: symphonia::core::formats::Packet = probed.format.next_packet()?;
             if decoder.decode(&packet)?.frames() > 0 {
@@ -274,8 +237,7 @@ async fn stream_first_audio(
     Ok(consumed.load(Ordering::Relaxed))
 }
 
-/// Decodes a downloaded file until the first sample, so both paths are measured
-/// to the same point rather than one of them being allowed to stop earlier.
+/// Decodes a downloaded file to its first sample, the same point the stream is measured to.
 fn decode_first_sample(path: &Path) -> anyhow::Result<()> {
     use symphonia::core::formats::FormatOptions;
     use symphonia::core::io::MediaSourceStream;
@@ -301,10 +263,7 @@ fn decode_first_sample(path: &Path) -> anyhow::Result<()> {
     }
 }
 
-/// An HTTP response as a media source: forward-only, and no seeking.
-///
-/// Chunk by chunk, because buffering the whole response first would measure the
-/// download again and hide the thing being measured.
+/// An HTTP response as a forward-only media source, read chunk by chunk.
 struct Piped {
     response: reqwest::Response,
     unread: std::io::Cursor<Vec<u8>>,
@@ -332,8 +291,7 @@ impl Piped {
 
 impl std::io::Read for Piped {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        // Whatever has arrived but not been demuxed yet is served first: a chunk
-        // that has landed is not dropped.
+        // Bytes that arrived but weren't demuxed yet are served first.
         let read = self.unread.read(buf)?;
         if read > 0 {
             return Ok(read);

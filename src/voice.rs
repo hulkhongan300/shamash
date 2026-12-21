@@ -258,8 +258,7 @@ impl VoiceService {
         self.stop(guild_id).await
     }
 
-    /// `in_target`: people in the configured channel; `here`: people in the bot's
-    /// current channel (may differ if it was dragged), if connected.
+    /// `in_target`: people in the configured channel; `here`: people in the bot's channel, if connected.
     fn what_to_do(in_target: usize, here: Option<usize>) -> Presence {
         match here {
             Some(0) => Presence::Leave,
@@ -313,8 +312,7 @@ impl VoiceService {
         Self::member_is_in(channel, target)
     }
 
-    /// The rule, split out because serenity's `Cache` can't be filled in tests.
-    /// Unknown (`None`) is refused: a wrong refusal costs a retry, a wrong allow doesn't.
+    /// Whether a member is in `target`; unknown is refused, as a wrong refusal only costs a retry.
     pub fn member_is_in(channel: Option<ChannelId>, target: ChannelId) -> bool {
         channel == Some(target)
     }

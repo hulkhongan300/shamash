@@ -279,3 +279,25 @@ async fn the_loop_hears_unlock_while_locked() {
     handle.await.unwrap();
     assert_eq!(*heard.lock().unwrap(), 2, "a wake and the utterance");
 }
+
+/// Taking it would leave the timer nothing to expire, and the music ducked for good.
+#[test]
+fn an_expired_arming_is_left_for_its_timer_to_undo() {
+    let armed = Armed::default();
+    let deadline = Instant::now() - Duration::from_secs(1);
+    armed.lock().insert(7, deadline);
+
+    assert!(!armed.take(7), "an expired arming is not a request");
+    assert!(
+        armed.expire(7, deadline),
+        "the timer must still find it and unduck"
+    );
+}
+
+#[test]
+fn a_live_arming_is_taken_once() {
+    let armed = Armed::default();
+    armed.arm(7);
+    assert!(armed.take(7));
+    assert!(!armed.take(7));
+}

@@ -196,8 +196,7 @@ impl Queue {
         })
     }
 
-    /// Moves past a song that could not start, never repeating it, so a dead
-    /// song can't stay "current" and wedge the queue; `None` if something else advanced first.
+    /// Moves past a song that could not start; `None` if something else advanced first.
     pub fn skip_failed(&self, generation: u64) -> Option<Advanced> {
         let mut state = self.lock();
         if state.generation != generation {
@@ -226,13 +225,19 @@ impl Queue {
         state.repeat
     }
 
-    /// Drops the current song without starting another.
+    /// Drops the current song and everything waiting, as Stop does.
     pub fn clear(&self) -> Option<Queued> {
         let mut state = self.lock();
         state.paused = false;
+        state.pending.clear();
         // So its "ended" event can't advance the queue.
         state.generation = state.generation.wrapping_add(1);
         state.current.take()
+    }
+
+    /// Whether nothing has advanced or stopped the queue since `generation` started.
+    pub fn is_current(&self, generation: u64) -> bool {
+        self.lock().generation == generation
     }
 
     /// The song playing now, if any.

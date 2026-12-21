@@ -119,8 +119,7 @@ fn the_gate_wakes_however_the_wake_model_spells_groovy_play() {
     }
 }
 
-/// How the request model wrote it. Parakeet 0.6B writes "Ruby" for most voices,
-/// so a "Ruby, play your card" said to a person is queued too.
+/// Parakeet 0.6B writes "Ruby" for "groovy", so "Ruby, play your card" said to a person is queued too.
 #[test]
 fn a_command_is_heard_however_the_request_model_spells_groovy_play() {
     let parser = parser();

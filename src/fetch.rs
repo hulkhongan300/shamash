@@ -1,9 +1,4 @@
-//! Downloads a YouTube video's audio, or hands back the URL to play it from.
-//!
-//! Songbird's `YoutubeDl` forces Opus, which Symphonia 0.5 cannot decode, so we
-//! pick AAC/MP4 ourselves and stream it while caching in the background; download
-//! and transcode is the fallback. The URL comes from [`crate::youtube`], or yt-dlp when that fails. One file per video id, so tracks never overwrite
-//! each other and a cached file can be reused.
+//! A video's audio: a stream URL (innertube, else yt-dlp) or a cached download, one file per video id.
 
 use crate::queue::Source;
 use crate::timing::Timing;
@@ -49,8 +44,7 @@ async fn remove_file(path: &Path, what: &str) {
     }
 }
 
-/// Returns where to play `video_id` from: cached file, [`Source::Stream`], or a fresh download.
-/// Songs in `in_use` are never pruned.
+/// Where to play `video_id` from: cache, stream or fresh download; songs in `in_use` are never pruned.
 pub async fn fetch(
     video_id: &str,
     url: &str,
@@ -197,8 +191,7 @@ async fn extract(url: &str, timing: &Timing) -> anyhow::Result<serde_json::Value
 /// The longest a fresh stream is waited for; past it the probe decides as usual.
 const MAX_OPENING_WAIT: Duration = Duration::from_secs(8);
 
-/// How long until YouTube serves a freshly extracted URL: it 403s for a few seconds
-/// first, and yt-dlp reports when that ends as `available_at` (unix seconds).
+/// How long until a fresh yt-dlp URL stops answering 403, from its `available_at` (unix seconds).
 fn opens_in(json: &serde_json::Value) -> Option<Duration> {
     let opens_at = json
         .get("formats")?
@@ -213,9 +206,7 @@ fn opens_in(json: &serde_json::Value) -> Option<Duration> {
     Some(Duration::from_secs_f64((opens_at - now).max(0.0)).min(MAX_OPENING_WAIT))
 }
 
-/// Polls a fresh stream until it serves or `opens_in` passes, so the probe at playback
-/// doesn't see the opening 403 and fall back to a full yt-dlp download.
-/// It often opens well before `available_at`, hence polling rather than sleeping.
+/// Polls a fresh stream until it serves, so the playback probe doesn't hit the opening 403 and fall back to a download.
 async fn wait_until_open(stream: &Streamable, opens_in: Option<Duration>, timing: &Timing) {
     let Some(opens_in) = opens_in.filter(|wait| !wait.is_zero()) else {
         return;
@@ -531,10 +522,7 @@ async fn existing(stem: &str, dir: &Path) -> Option<PathBuf> {
     None
 }
 
-/// The yt-dlp arguments used for every download.
-///
-/// `--force-overwrites` so a stale file is not silently "skipped"; no `--no-part`,
-/// so a playing track keeps its old inode.
+/// yt-dlp download arguments: `--force-overwrites` so a stale file isn't skipped; no `--no-part`, so a playing file keeps its inode.
 fn download_args(url: &str, dir: &Path, stem: &str, format: &str) -> Vec<OsString> {
     let output = dir.join(format!("{stem}.%(ext)s"));
     [

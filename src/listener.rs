@@ -1,5 +1,4 @@
-//! Receiving voice from Discord, one stream (SSRC) per speaker, never mixed:
-//! the model hears overlapping voices badly.
+//! Voice from Discord, one stream (SSRC) per speaker and never mixed: the model hears overlapping voices badly.
 
 use crate::audio::rms;
 use crate::wake::{Ssrc, Tick};
@@ -59,8 +58,7 @@ pub fn to_f32(frame: &[i16]) -> Vec<f32> {
     frame.iter().map(|s| f32::from(*s) / 32768.0).collect()
 }
 
-/// Splits a tick per speaker; silent speakers get zeros, since Discord never
-/// sends silence and an utterance could otherwise never end.
+/// Splits a tick per speaker; silent ones get zeros, since Discord sends no silence and an utterance could never end.
 pub fn split_tick<'a>(
     speaking: impl IntoIterator<Item = (Ssrc, Option<&'a [i16]>)>,
     silent: impl IntoIterator<Item = Ssrc>,
@@ -158,8 +156,7 @@ impl TickDiag {
         }
     }
 
-    /// Reports and resets once `interval` passed; tick-driven so "nothing
-    /// received" differs from "silence received".
+    /// Reports and resets once `interval` passed; tick-driven so "nothing received" differs from silence.
     fn report(&mut self, now: Instant, interval: Duration) -> Option<String> {
         let elapsed = now.saturating_duration_since(self.since);
         if elapsed < interval {
@@ -222,8 +219,7 @@ impl EventHandler for VoiceTickHandler {
                 let _ = self.tx.send(split);
             }
         }
-        // Must stay `None`: returning the event silently unregisters the
-        // handler (songbird `EventStore::process_untimed`), deafening the bot.
+        // Must stay `None`: returning the event unregisters the handler and deafens the bot.
         None
     }
 }

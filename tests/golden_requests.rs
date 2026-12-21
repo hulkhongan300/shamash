@@ -1,21 +1,4 @@
-//! The golden set: spoken requests, the song each one means, and the catalog
-//! hits it has to choose from.
-//!
-//! This is the acceptance test the whole resolver design rests on. Every case
-//! runs twice:
-//!
-//! - **present** — the true song is among the hits. It must be played, or
-//!   offered as a choice that includes it. Never replaced by something else.
-//! - **absent** — the true song has been removed. Nothing may be played at all.
-//!
-//! The absent mode is the one that matters. The old scorer confidently played a
-//! wrong song in 11 of 19 such cases; the failure it produced is a bot that
-//! plays the wrong music with no feedback, which is worse than one that says
-//! it could not tell.
-//!
-//! Everything here is offline: the hits are hand-written stand-ins for what the
-//! catalog providers really return, which is enough to test the *decision* and
-//! not the HTTP.
+//! Spoken requests, the song each means, and the hits to choose from; with the song absent, nothing may play.
 
 use shamash::matcher::{self, Verdict};
 
@@ -26,8 +9,7 @@ fn key(hit: &Hit) -> (&str, &str) {
     (hit.0, hit.1)
 }
 
-/// A spoken request, the song it means, and the other songs a provider would
-/// plausibly have returned alongside it.
+/// A spoken request, the song it means, and the other songs a provider would plausibly return.
 struct Case {
     said: &'static str,
     truth: Hit,
@@ -42,12 +24,7 @@ fn c(said: &'static str, truth: Hit, others: Vec<Hit>) -> Case {
     }
 }
 
-/// Requests, real-looking mishearings, and the distractors around them.
-///
-/// Grouped by the way speech-to-text actually goes wrong: names mangled, words
-/// dropped or added, "by" swallowed, titles that are ordinary words, the same
-/// title by two artists, non-English titles, and the artist named before the
-/// song rather than after.
+/// Requests and realistic mishearings, grouped by how speech-to-text goes wrong.
 fn golden() -> Vec<Case> {
     vec![
         // ---- misheard proper nouns, artist named after the title -------------
@@ -425,9 +402,7 @@ fn golden() -> Vec<Case> {
             ("아이유", "밤편지"),
             vec![("아이유", "너의 이름"), ("아이유", "Love wins all")],
         ),
-        // ---- requests with filler around them --------------------------------
-        // The parser has already removed the wake word and "play" by this
-        // point, so these are what the matcher actually sees.
+        // Requests with filler; the parser has already removed the wake word and "play".
         c(
             "hey shape of you please",
             ("Ed Sheeran", "Shape of You"),
@@ -438,8 +413,7 @@ fn golden() -> Vec<Case> {
             ("Justin Bieber", "Despacito"),
             vec![("Luis Fonsi", "Despacito"), ("Justin Bieber", "Sorry")],
         ),
-        // A one-word title two artists share. Nothing in the request separates
-        // them, so the matcher must offer both rather than coin-flip.
+        // A one-word title two artists share: the matcher must offer both.
         c(
             "hello",
             ("Adele", "Hello"),
@@ -569,33 +543,21 @@ fn golden() -> Vec<Case> {
     ]
 }
 
-/// Requests the matcher is expected to refuse, with the reason each one is a
-/// *safe* refusal rather than a gap.
-///
-/// Every one of these is a case where nothing in the request distinguishes the
-/// song from its neighbours without a catalog lookup the matcher cannot do.
-/// All are rescued downstream -- by the artist-only query, YouTube Music's
-/// spell-correcting search, the LLM rewrite, or by offering the user a choice --
-/// and none is played on a guess.
+/// Requests the matcher should refuse, and why the refusal is safe: they are rescued downstream, never played on a guess.
 const EXPECTED_REFUSALS: [(&str, &str); 4] = [
-    // The transcript said "jimi hendrix"; the catalog says "The Jimi Hendrix
-    // Experience".
+    // The transcript said "jimi hendrix"; the catalog says "The Jimi Hendrix Experience".
     (
         "take me by the hand by jimi hendrix",
         "the artist was named by a different name",
     ),
-    // Words were dropped from the middle of the title: "the dark side of the
-    // moon" heard as "dark side moon". A matching window is contiguous and the
-    // missing words are in the middle of it.
+    // "the dark side of the moon" heard as "dark side moon": a match window is contiguous.
     (
         "dark side moon pink floyd",
         "words were dropped from inside the title",
     ),
-    // "something" carries no identity, so there is nothing to match a specific
-    // song against.
+    // "something" carries no identity to match.
     ("something by adele", "the request named no song"),
-    // "savage" heard for "Twenty One Pilots" is a heavy mishearing of a band
-    // name, not a song title.
+    // "savage" for "Twenty One Pilots" is a band name half misheard.
     ("twenty two savage", "the artist was misheard by half"),
 ];
 
@@ -637,8 +599,7 @@ fn a_present_song_is_played_or_offered() {
         resolved * 100 >= cases * 90,
         "only {resolved} of {cases} present-mode cases resolved"
     );
-    // Nothing predicted may have started resolving silently: that would be a
-    // threshold change hiding inside a test edit.
+    // None may start resolving silently: that would be a threshold change hidden in a test edit.
     for (said, why) in EXPECTED_REFUSALS {
         assert!(
             refused.contains(&said),
@@ -647,11 +608,7 @@ fn a_present_song_is_played_or_offered() {
     }
 }
 
-/// The true song is absent: nothing may be played.
-///
-/// This is the test that matters. A wrong confident answer is worse than asking,
-/// because the listener hears a song nobody asked for and has no way to tell it
-/// from a right one.
+/// The true song is absent: nothing may be played, as a wrong confident answer is worse than asking.
 #[test]
 fn an_absent_song_is_never_played() {
     for case in golden() {
@@ -683,8 +640,7 @@ fn an_absent_song_is_never_played() {
     }
 }
 
-/// The set itself has to be big enough to be worth having, and the two modes
-/// have to agree about it, or this file is decoration.
+/// The set must be big enough to matter, and both modes must agree on it.
 #[test]
 fn the_golden_set_is_worth_running() {
     let cases = golden();
@@ -706,9 +662,7 @@ fn the_golden_set_is_worth_running() {
     }
 }
 
-/// The same title by two artists, with no artist named, must ask rather than
-/// pick. This is the README's "Look at Me" case, and the reason `decide` has an
-/// artist gap at all.
+/// The same title by two artists, no artist named: ask rather than pick.
 #[test]
 fn a_title_two_artists_share_is_offered_not_guessed() {
     let hits = [
@@ -729,9 +683,7 @@ fn a_title_two_artists_share_is_offered_not_guessed() {
     ));
 }
 
-/// A request that names the artist but a title the artist never recorded must
-/// not be answered with that artist's other songs. This is the acceptance row
-/// "true song missing, right artist named".
+/// The right artist but a title they never recorded must not be answered with their other songs.
 #[test]
 fn a_missing_song_by_a_named_artist_is_not_swapped_for_another() {
     let hits = [
@@ -745,8 +697,7 @@ fn a_missing_song_by_a_named_artist_is_not_swapped_for_another() {
     );
 }
 
-/// Two recordings of one song are one song, so a "(Live)" hit must not make the
-/// request ambiguous.
+/// Two recordings of one song are one song, so a "(Live)" hit must not make the request ambiguous.
 #[test]
 fn versions_of_one_song_are_not_an_ambiguity() {
     let hits = [

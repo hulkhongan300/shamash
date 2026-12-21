@@ -1,7 +1,6 @@
 use super::*;
 
-/// Calls a frame voiced when its first sample is non-zero, so a test says
-/// exactly which frames are speech.
+/// Calls a frame voiced when its first sample is non-zero, so a test says exactly which frames are speech.
 pub(crate) struct Marked;
 
 impl VoiceDetector for Marked {
@@ -53,8 +52,7 @@ fn speech_starts_after_the_onset_and_ends_after_the_hangover() {
     assert!(!s.in_speech());
 }
 
-/// The fault this module exists to fix: quiet audio inside an utterance
-/// used to be cut out of it.
+/// Quiet audio inside an utterance must stay in it.
 #[test]
 fn quiet_audio_inside_an_utterance_is_kept() {
     let mut s = segmenter();

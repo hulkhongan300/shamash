@@ -133,19 +133,18 @@ fn a_stopped_song_does_not_come_back_when_it_reports_ending() {
         queue.advance_if_current(playing.generation).is_none(),
         "a cleared song must not advance the queue"
     );
-    assert_eq!(queue.pending(), 1, "the waiting song survives a stop");
 }
 
+/// Otherwise the next request queues behind them and nothing plays.
 #[test]
-fn stopping_keeps_the_waiting_songs() {
+fn stopping_empties_the_queue() {
     let queue = Queue::default();
     queue.push(song("playing"));
     queue.push(song("waiting"));
     queue.advance();
 
     assert!(queue.clear().is_some());
-    assert!(queue.current().is_none());
-    assert_eq!(queue.pending(), 1, "the waiting song survives a stop");
+    assert!(queue.is_idle(), "a request after a stop must start at once");
 }
 
 #[test]
@@ -214,9 +213,6 @@ fn in_use_covers_the_playing_song_and_the_whole_queue() {
 
     queue.advance();
     assert_eq!(queue.in_use().len(), 2);
-
-    queue.clear();
-    assert_eq!(queue.in_use(), vec![PathBuf::from("/tmp/second.m4a")]);
 
     queue.advance();
     assert_eq!(
@@ -446,8 +442,7 @@ fn a_moved_song_keeps_its_id() {
     assert_eq!(id_of(&queue, "c"), c);
 }
 
-/// A song that cannot start must leave "current", or the dashboard shows it
-/// playing in silence and every later request queues behind it forever.
+/// A song that cannot start must leave "current", or later requests queue behind it forever.
 #[test]
 fn a_song_that_fails_to_start_is_skipped_and_not_repeated() {
     let queue = Queue::default();
@@ -463,5 +458,26 @@ fn a_song_that_fails_to_start_is_skipped_and_not_repeated() {
     assert!(
         queue.skip_failed(after.generation).is_none(),
         "a stale skip does not drop the song now playing"
+    );
+}
+
+/// What a song that finished loading checks before it plays.
+#[test]
+fn a_skip_or_stop_makes_a_loading_song_stale() {
+    let queue = Queue::default();
+    queue.push(song("first"));
+    queue.push(song("second"));
+    let first = queue.advance();
+    assert!(queue.is_current(first.generation));
+
+    let second = queue.advance();
+    assert!(
+        !queue.is_current(first.generation),
+        "skipped while it loaded"
+    );
+    queue.clear();
+    assert!(
+        !queue.is_current(second.generation),
+        "stopped while it loaded"
     );
 }

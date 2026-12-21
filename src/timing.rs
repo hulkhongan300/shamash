@@ -1,6 +1,4 @@
-//! Per-request stage timings, logged as one summary line so "the bot was slow" says which stage.
-//!
-//! Cloning is a handle copy, so nested stages share one request.
+//! Per-request stage timings, logged as one summary line; clones share one request.
 
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};

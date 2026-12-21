@@ -3,13 +3,11 @@ use shamash::config::Config;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
-/// Default filter: `warn` for everything, `info` only for our own modules
-/// (serenity and songbird log per packet at info).
+/// `warn` for everything, `info` for our modules: serenity and songbird log per packet at info.
 const DEFAULT_LOG: &str =
     "warn,shamash::pipeline=info,shamash::direct=info,shamash::bot=info,shamash::voice=info";
 
-/// Drops songbird's "RTCP decryption failed" warning, which fires constantly on
-/// a healthy connection and has no config switch.
+/// Drops songbird's "RTCP decryption failed" warning, which fires constantly on a healthy connection.
 #[derive(Clone)]
 struct WithoutRtcpNoise<S> {
     inner: S,

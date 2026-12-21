@@ -1,18 +1,4 @@
-//! Whether a spoken request was for a whole album, and which one.
-//!
-//! Saying "album" ([`crate::parser::album_request`]) searches only albums.
-//! Otherwise song and album are searched together and [`settle`] decides:
-//!
-//! | the songs | the artist was named | what happens |
-//! | --- | --- | --- |
-//! | nothing matched | yes | the album plays |
-//! | nothing matched | no | "Which one?", with the album on offer |
-//! | several songs | either | "Which one?", the album first, then the songs |
-//! | one song | yes | "Which one?": the song or the album |
-//! | one song | no | the song plays |
-//!
-//! Unsaid, an album's title must match near-exactly, and singles never count
-//! (YouTube Music lists most songs as their own single).
+//! Whether a spoken request meant a whole album; [`settle`] weighs the song hits against the album.
 
 use crate::matcher::{self, Verdict};
 use crate::parser::PlayRequest;
@@ -27,7 +13,7 @@ pub fn query(request: &PlayRequest) -> String {
     }
 }
 
-/// Title bar when "album" was not said; the matcher's 0.65 is too loose to interrupt a song.
+/// Title bar when "album" was not said; [`matcher::TITLE_GATE`] is too loose to interrupt a song.
 const UNSAID_TITLE: f32 = 0.9;
 
 /// Which releases match the words.

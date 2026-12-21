@@ -1,8 +1,4 @@
-//! Speech recognition through transcribe.cpp, linked directly.
-//!
-//! The model stays loaded for the process: shelling out to `handy` cost ~350 ms
-//! per utterance versus ~50 ms resident. Backend is left `Auto` so ggml picks
-//! Vulkan/Metal itself; forcing one would break the macOS build.
+//! Speech recognition through transcribe.cpp, the model held in process; backend left `Auto`, as forcing one breaks macOS.
 
 use crate::model;
 use crate::transcriber::Transcriber;

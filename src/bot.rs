@@ -30,8 +30,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub async fn start(config: Config) -> anyhow::Result<()> {
-    // The wake model runs on every utterance so stays resident; the request model
-    // loads on the first wake word. Both are downloaded now, not on first use.
+    // Downloaded now, not on first use; the wake model stays resident, the request model loads on the first wake.
     if config.asr_engine == AsrEngine::Direct {
         for spec in [&config.wake_model, &config.request_model] {
             crate::model::ensure(spec).await?;
@@ -327,9 +326,7 @@ impl Handler {
         self.dashboard_button(ctx, button).await
     }
 
-    /// A press on the `/play` chooser: a song, the next page, or nothing.
-    ///
-    /// Refusals are the one response; later errors go in a follow-up (Discord rejects a second response).
+    /// A press on the `/play` chooser; later errors go in a follow-up, as Discord rejects a second response.
     async fn asked_button(&self, ctx: &Context, button: ComponentInteraction, asked: Asked) {
         let Some(guild_id) = button.guild_id else {
             return;

@@ -1,7 +1,4 @@
-//! Offline matching of a spoken request against catalog hits (pure, no network).
-//!
-//! Titles score against the best *window* of spoken words (artist order varies),
-//! and words the hit leaves unexplained lower the score ("Lover" vs "love story").
+//! Offline matching of a spoken request against catalog hits.
 
 use rphonetic::{DoubleMetaphone, Encoder};
 use strsim::{jaro_winkler, normalized_damerau_levenshtein as ndl};
@@ -15,10 +12,7 @@ pub const MARGIN: f32 = 0.10;
 /// Same title by another artist within this gap of the winner => ask which artist.
 pub const ARTIST_GAP: f32 = 0.06;
 
-/// Lowercase, drop decorations and release-noise words.
-///
-/// Brackets after the title starts are dropped; a leading one is kept, as in
-/// "(I Can't Get No) Satisfaction".
+/// Lowercase, drop decorations and release-noise words; a leading bracket stays, as in "(I Can't Get No) Satisfaction".
 pub fn normalize(text: &str) -> String {
     let mut kept = String::with_capacity(text.len());
     let mut started = false;
@@ -128,9 +122,7 @@ fn phonetic_key(s: &str) -> String {
         .collect()
 }
 
-/// Similarity of two *normalized* strings, 0..=1.
-///
-/// Jaro-Winkler is capped by edit similarity so "hello" doesn't match "hello brother".
+/// Similarity of two normalized strings, 0..=1; Jaro-Winkler capped by edit similarity so "hello" doesn't match "hello brother".
 pub fn sim(a: &str, b: &str) -> f32 {
     if a.is_empty() || b.is_empty() {
         return 0.0;
@@ -217,10 +209,7 @@ pub enum Verdict<'a, T> {
     NoMatch,
 }
 
-/// Decides between hits, de-duplicated on normalized `key` (artist, title).
-///
-/// Confident needs [`TITLE_GATE`], [`ACCEPT`], a [`MARGIN`] over other songs, and
-/// no same title by another artist within [`ARTIST_GAP`].
+/// Decides between hits, de-duplicated on normalized artist and title.
 pub fn decide<'a, T>(
     transcript: &str,
     hits: &'a [T],

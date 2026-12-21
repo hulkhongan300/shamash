@@ -101,8 +101,7 @@ impl ListenerPipeline {
         tx
     }
 
-    /// Ducks synchronously so the following utterance can never unduck first;
-    /// the tone runs on its own task so a slow request cannot delay it.
+    /// Ducks synchronously so the next utterance can't unduck first; the tone runs on its own task.
     fn handle_wake(self: &Arc<Self>, guild_id: GuildId, ssrc: Ssrc) {
         self.player.duck(guild_id, ssrc, true);
         let this = Arc::clone(self);
@@ -219,8 +218,7 @@ impl ListenerPipeline {
         false
     }
 
-    /// The songs in one request: "x and play y" always splits; a bare "and"
-    /// only when the whole phrase is not one song, as "Me and Bobby McGee" is.
+    /// The songs in one request: "x and play y" always splits, a bare "and" only if the whole phrase isn't one song.
     async fn songs(
         &self,
         guild_id: GuildId,

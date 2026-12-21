@@ -32,11 +32,7 @@ const ASKS: &[&[&str]] = &[
 /// "please", in English or Portuguese, before the verb.
 const PLEASE: &[&[&str]] = &[&["please"], &["por", "favor"]];
 
-/// Verbs that ask for a song after the wake word; the models often write "play" as "played".
-///
-/// Not "queue": the wake model runs it into the next word ("cubohemian rhapsody").
-/// The Portuguese ones need a model that writes Portuguese, such as Parakeet v3;
-/// "toka" is how the English wake model writes "toca".
+/// Verbs that ask for a song; not "queue", which the wake model runs into the next word.
 const VERBS: &[&[&str]] = &[
     &["play"],
     &["played"],
@@ -148,9 +144,7 @@ fn after_verb<'a>(words: &'a [&'a str]) -> Option<&'a [&'a str]> {
     VERBS.iter().find_map(|verb| words.strip_prefix(*verb))
 }
 
-/// The control when `words` are exactly "[could you] [please] <control> [tail]".
-///
-/// Only a [`TAILS`] word may follow, so "that's so groovy, stop talking" does not leave the channel.
+/// The control when `words` are exactly "[could you] [please] <control> [tail]", so chatter can't trigger one.
 fn control_word(words: &[&str]) -> Option<Control> {
     let words = after_ask(words);
     let words = TAILS
@@ -163,15 +157,7 @@ fn control_word(words: &[&str]) -> Option<Control> {
         .map(|(_, control)| *control)
 }
 
-/// Whether `heard` could be a speech model's spelling of the wake word `wake`.
-///
-/// They lose vowels and the first consonant ("rove", "Roovy" for "groovy") but
-/// keep the rest, so the consonants are compared: all the same, or the same but
-/// for the first. The word must also end alike, in a vowel or not, which keeps
-/// "rob played" out, and its first vowel must be as far back ("o"/"u" or not),
-/// which keeps "drive", "brave" and "Harvey" out. Under three consonants it
-/// must be exact, or "bot" would wake on "but". "b" counts as "v" because both
-/// models write "Ruby" for "groovy".
+/// Whether `heard` could be a model's spelling of `wake`, compared by consonants since models drop the first one.
 fn sounds_like(heard: &str, wake: &str) -> bool {
     if heard == wake {
         return true;
@@ -279,12 +265,7 @@ impl CommandParser {
         self.wake_words.contains(word)
     }
 
-    /// Where the request starts, when `words[at]` sounds like a wake word and a
-    /// verb follows it, perhaps asked politely: "groovy, could you please play".
-    ///
-    /// By sound, not spelling: spelled exactly, four in five requests were missed
-    /// in tests with 40 voices, as both models drop or swap the "g" ("ruby
-    /// played", "Roovy, play").
+    /// Where the request starts if `words[at]` sounds like a wake word and a verb follows; by sound, as models mangle the "g".
     fn request_start(&self, words: &[&str], at: usize) -> Option<usize> {
         if !self.sounds_like_wake(words[at]) {
             return None;
@@ -393,8 +374,7 @@ fn next_song<'a>(words: &'a [&'a str]) -> Option<&'a [&'a str]> {
     after_verb(linked.unwrap_or(words)).or(linked)
 }
 
-/// The songs in "x and y": split at every "and" when `every`, else only where
-/// another song surely follows ("and play y"), so "Me and Bobby McGee" stays whole.
+/// The songs in "x and y": every "and" when `every`, else only before another verb, so "Me and Bobby McGee" stays whole.
 pub fn songs(query: &str, every: bool) -> Vec<PlayRequest> {
     let words: Vec<&str> = query.split(' ').filter(|w| !w.is_empty()).collect();
     let mut parts = Vec::new();
