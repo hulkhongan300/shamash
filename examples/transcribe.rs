@@ -28,7 +28,7 @@ fn main() -> anyhow::Result<()> {
         );
         std::env::set_var(
             "VOICE_CHANNEL_ID",
-            std::env::var("VOICE_CHANNEL_ID").unwrap_or_else(|_| "0".into()),
+            std::env::var("VOICE_CHANNEL_ID").unwrap_or_else(|_| "1".into()),
         );
     }
     let config = Config::from_env()?;
