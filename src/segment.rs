@@ -44,7 +44,7 @@ impl Default for Earshot {
 
 impl VoiceDetector for Earshot {
     fn score(&mut self, frame: &[f32]) -> f32 {
-        self.0.predict_f32(frame)
+        self.0.predict(frame).as_f32()
     }
 
     fn reset(&mut self) {

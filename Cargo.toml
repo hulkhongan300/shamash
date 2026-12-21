@@ -35,13 +35,13 @@ symphonia = { version = "0.5.5", default-features = false, features = [
 ] }
 tokio = { version = "1.53.1", features = ["full"] }
 # The speech engine, model held in process; `vulkan` runs it on the GPU and needs the Vulkan headers and `glslc` to build.
-transcribe-cpp = { version = "0.2.4", features = ["vulkan"] }
+transcribe-cpp = { version = "0.6.0", features = ["vulkan"] }
 # YouTube search and audio URLs in process; yt-dlp stays the fallback and the download path.
 innertube-rs = "0.14.1"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
-rphonetic = "3"
-earshot = "1.2.2"
+rphonetic = "4"
+earshot = "2.0.0"
 # Never add whisper-rs: it vendors its own ggml, and linking both fails on duplicate symbols.
 
 [dev-dependencies]
