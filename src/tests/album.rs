@@ -313,3 +313,19 @@ mod probe2 {
         }
     }
 }
+
+#[test]
+fn an_album_named_by_a_symbol_is_found_when_said_aloud() {
+    let albums =
+        [("?", "XXXTENTACION"), ("17", "XXXTENTACION")].map(|(title, artist)| CatalogAlbum {
+            title: title.to_string(),
+            artist: artist.to_string(),
+            kind: ReleaseKind::Album,
+            year: None,
+            playlist_id: title.to_string(),
+        });
+    assert_eq!(
+        find("question mark xxxtentacion", &albums, true),
+        Found::One(albums[0].clone())
+    );
+}

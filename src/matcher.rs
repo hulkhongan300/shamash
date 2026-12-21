@@ -29,7 +29,25 @@ pub fn normalize(text: &str) -> String {
             _ => kept.push(' '),
         }
     }
+    if kept.trim().is_empty() {
+        return spelled_symbols(text);
+    }
     noise_words(&kept).join(" ")
+}
+
+/// A title that is only symbols ("?", "÷") as it is said aloud; punctuation elsewhere is noise.
+fn spelled_symbols(text: &str) -> String {
+    text.chars()
+        .filter_map(|c| match c {
+            '?' => Some("question mark"),
+            '!' => Some("exclamation mark"),
+            '+' => Some("plus"),
+            '=' => Some("equals"),
+            '÷' => Some("divide"),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// [`normalize`] with numbers spelled out; scoring only, since memory keys stay normalized.
