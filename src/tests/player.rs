@@ -9,7 +9,9 @@ fn a_redraw_keeps_the_page_the_dashboard_is_on() {
     assert_eq!(dashboards.page(guild), Page::NowPlaying);
 
     let queue = Page::Queue { selected: Some(3) };
-    dashboards.set(guild, ChannelId::new(1), MessageId::new(2), queue);
+    dashboards.adopt(guild, ChannelId::new(1), MessageId::new(2), Some(queue));
+    // A draw posting a new message records only that.
+    dashboards.adopt(guild, ChannelId::new(1), MessageId::new(3), None);
     assert_eq!(dashboards.page(guild), queue, "and the song picked in it");
 
     // After a deleted message, the next post starts on now-playing.

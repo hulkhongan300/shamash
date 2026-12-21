@@ -19,6 +19,11 @@ fn the_connection_never_reads_dot_env() {
 }
 
 #[test]
+fn a_failed_connection_is_an_error_so_it_is_retried() {
+    assert_eq!(session_options().fail_fast, Some(true));
+}
+
+#[test]
 fn a_running_time_is_read_as_seconds() {
     assert_eq!(seconds("3:54"), Some(234.0));
     assert_eq!(seconds("1:02:03"), Some(3723.0));

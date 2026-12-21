@@ -84,9 +84,14 @@ impl Armed {
 
     /// Consumes the arming, returning whether it was still live.
     pub fn take(&self, ssrc: Ssrc) -> bool {
-        self.lock()
-            .remove(&ssrc)
-            .is_some_and(|deadline| Instant::now() < deadline)
+        let mut all = self.lock();
+        let live = all
+            .get(&ssrc)
+            .is_some_and(|deadline| Instant::now() < *deadline);
+        if live {
+            all.remove(&ssrc);
+        }
+        live
     }
 
     /// Disarms only if still armed with `deadline`, so an old timer can't cancel a newer arming.

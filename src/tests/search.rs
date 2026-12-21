@@ -707,7 +707,7 @@ async fn a_rewrite_can_rescue_a_request_the_words_could_not() {
     // The words as heard match nothing; the rewrite names the song.
     let catalog = stub_catalog(vec![catalog_track("Tame Impala", "Dracula", Some(205.0))]);
     let resolved = resolve_request(
-        &request("drakoola tame implala"),
+        &request("that vampire one from the radio"),
         &catalog,
         Some("dracula tame impala"),
         None,

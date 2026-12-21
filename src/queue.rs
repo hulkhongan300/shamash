@@ -230,9 +230,15 @@ impl Queue {
     pub fn clear(&self) -> Option<Queued> {
         let mut state = self.lock();
         state.paused = false;
+        state.pending.clear();
         // So its "ended" event can't advance the queue.
         state.generation = state.generation.wrapping_add(1);
         state.current.take()
+    }
+
+    /// Whether nothing has advanced or stopped the queue since `generation` started.
+    pub fn is_current(&self, generation: u64) -> bool {
+        self.lock().generation == generation
     }
 
     /// The song playing now, if any.

@@ -43,6 +43,8 @@ async fn client() -> anyhow::Result<&'static Session> {
 fn session_options() -> SessionOptions {
     SessionOptions {
         cookie: Some(String::new()),
+        // Otherwise a failed setup returns a session that serves nothing, kept until restart.
+        fail_fast: Some(true),
         ..Default::default()
     }
 }

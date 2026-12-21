@@ -644,16 +644,14 @@ pub async fn resolve_request(
     let verdict = matcher::decide(&heard, &hits, |hit: &resolve::Hit| {
         (hit.artist.as_str(), hit.title.as_str())
     });
-    if let Resolved::Track { .. } = decide(&verdict)
+    // Only when the heard words matched nothing, and only a confident rewrite replaces them.
+    if matches!(verdict, matcher::Verdict::NoMatch)
         && let Some((rewritten, rewritten_hits)) = try_rewrite(catalog, rewrite, timing).await
     {
         let alternative = matcher::decide(&rewritten, &rewritten_hits, |hit: &resolve::Hit| {
             (hit.artist.as_str(), hit.title.as_str())
         });
-        // Only a confident rewrite displaces the heard words, and only if they matched nothing.
-        if matches!(verdict, matcher::Verdict::NoMatch)
-            && matches!(alternative, matcher::Verdict::Confident(_))
-        {
+        if matches!(alternative, matcher::Verdict::Confident(_)) {
             tracing::info!(
                 heard = %heard,
                 rewritten = %rewritten,

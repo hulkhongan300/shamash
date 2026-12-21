@@ -435,6 +435,29 @@ impl AutocompleteCache {
 #[derive(Debug, Clone, Default)]
 struct Busy(Arc<Mutex<HashMap<GuildId, Arc<AsyncMutex<()>>>>>);
 
+/// The playback lock; [`start_track`] lets it go while a song loads, so Skip and Stop stay live.
+struct Playback {
+    lock: Arc<AsyncMutex<()>>,
+    guard: Option<OwnedMutexGuard<()>>,
+}
+
+impl Playback {
+    async fn hold(lock: Arc<AsyncMutex<()>>) -> Self {
+        let guard = Some(Arc::clone(&lock).lock_owned().await);
+        Self { lock, guard }
+    }
+
+    fn release(&mut self) {
+        self.guard = None;
+    }
+
+    async fn reacquire(&mut self) {
+        if self.guard.is_none() {
+            self.guard = Some(Arc::clone(&self.lock).lock_owned().await);
+        }
+    }
+}
+
 impl Busy {
     fn get(&self, guild_id: GuildId) -> Arc<AsyncMutex<()>> {
         let mut locks = self.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -816,13 +839,7 @@ impl Dashboards {
             .unwrap_or(Page::NowPlaying)
     }
 
-    /// Records where a guild's dashboard lives and what it is showing.
-    fn set(&self, guild_id: GuildId, channel_id: ChannelId, message_id: MessageId, page: Page) {
-        self.lock().insert(guild_id, (channel_id, message_id, page));
-    }
-
-    /// Records the pressed message, and `page` if the press turns one, in one step,
-    /// so a draw finishing in between can't have its page overwritten.
+    /// Records the dashboard's message, and `page` if a press turns one; `None` keeps the current page.
     fn adopt(
         &self,
         guild_id: GuildId,
@@ -1040,7 +1057,9 @@ impl Player {
                     .await
             }
             Ok(Outcome::Played { starting: true }) => {
-                self.start_next(ctx, config, guild_id, timing).await;
+                let mut playback = Playback::hold(self.coordination.busy(guild_id)).await;
+                self.start_next(ctx, config, guild_id, timing, &mut playback)
+                    .await;
             }
             Ok(Outcome::Played { starting: false }) => {
                 self.move_dashboard_down(ctx, config, guild_id).await
@@ -1445,10 +1464,9 @@ impl Player {
 
     /// Skips the song playing, starting the next one queued.
     pub async fn skip(&self, ctx: &SerenityContext, config: &Config, guild_id: GuildId) {
-        let lock = self.coordination.busy(guild_id);
-        let _guard = lock.lock().await;
+        let mut playback = Playback::hold(self.coordination.busy(guild_id)).await;
         // Not part of a request, so nothing is timed.
-        self.start_next(ctx, config, guild_id, &Timing::default())
+        self.start_next(ctx, config, guild_id, &Timing::default(), &mut playback)
             .await;
     }
 
@@ -1494,8 +1512,7 @@ impl Player {
     ) -> bool {
         let (said, forgotten) = {
             // Under Skip's lock, so a song ending now cannot make this skip the next one.
-            let lock = self.coordination.busy(guild_id);
-            let _guard = lock.lock().await;
+            let mut playback = Playback::hold(self.coordination.busy(guild_id)).await;
             let Some(song) = self.queues.get(guild_id).current() else {
                 return false;
             };
@@ -1510,7 +1527,7 @@ impl Player {
             // Already judged by the listener; the skip must not count as quick too.
             self.pending.take(&song.url);
             tracing::info!(guild_id = %guild_id, said = %said, "wrong song; asking again");
-            self.start_next(ctx, config, guild_id, &Timing::default())
+            self.start_next(ctx, config, guild_id, &Timing::default(), &mut playback)
                 .await;
             (said, forgotten)
         };
@@ -1564,6 +1581,7 @@ impl Player {
         config: &Config,
         guild_id: GuildId,
         timing: &Timing,
+        playback: &mut Playback,
     ) {
         let queue = self.queues.get(guild_id);
         let advanced = queue.advance();
@@ -1573,7 +1591,7 @@ impl Player {
             self.started_at.set(guild_id, std::time::Instant::now());
         }
         let (handle, advanced, skipped) =
-            start_playable(&self.manager, guild_id, &queue, advanced, timing).await;
+            start_playable(&self.manager, guild_id, &queue, advanced, timing, playback).await;
         let started = handle.is_some();
         if let Some(handle) = handle {
             if self.ducks.is_ducked(guild_id) {
@@ -1582,7 +1600,7 @@ impl Player {
             self.tracks.set(guild_id, handle.clone());
             self.follow_when_finished(ctx, config, guild_id, handle, advanced.generation);
         }
-        draw(&self.board(), ctx, config, guild_id, None, started).await;
+        draw(&self.board(), ctx, config, guild_id, started).await;
         for title in &skipped {
             let failure = Failure::new(
                 Problem::FetchFailed,
@@ -1663,8 +1681,7 @@ impl Player {
             let mut generation = generation;
             while finished.recv().await.is_some() {
                 // Same lock as the commands, so an ending and a skip don't interleave.
-                let lock = this.coordination.busy(guild_id);
-                let _held = lock.lock().await;
+                let mut playback = Playback::hold(this.coordination.busy(guild_id)).await;
 
                 // A skip may have advanced already; the check makes a stale ending harmless.
                 let Some(advanced) = this.queues.get(guild_id).advance_if_current(generation)
@@ -1677,6 +1694,7 @@ impl Player {
                     &this.queues.get(guild_id),
                     advanced,
                     &Timing::default(),
+                    &mut playback,
                 )
                 .await;
                 // Track the new generation, or the next song looks superseded and the queue stops.
@@ -1714,7 +1732,7 @@ impl Player {
 
     /// Creates or updates the guild's dashboard; skipped silently without a channel.
     pub async fn draw_dashboard(&self, ctx: &SerenityContext, config: &Config, guild_id: GuildId) {
-        draw(&self.board(), ctx, config, guild_id, None, false).await;
+        draw(&self.board(), ctx, config, guild_id, false).await;
     }
 
     /// [`Self::draw_dashboard`], reposted at the bottom (same page) if newer messages buried it.
@@ -1724,7 +1742,7 @@ impl Player {
         config: &Config,
         guild_id: GuildId,
     ) {
-        draw(&self.board(), ctx, config, guild_id, None, true).await;
+        draw(&self.board(), ctx, config, guild_id, true).await;
     }
 
     /// Sticky mode: after someone posts in the dashboard's channel, moves it back down
@@ -1741,7 +1759,7 @@ impl Player {
         }
         let (board, ctx, config) = (self.board(), ctx.clone(), config.clone());
         debounce(&self.stickies, guild_id, STICKY_QUIET, async move {
-            draw(&board, &ctx, &config, guild_id, None, true).await;
+            draw(&board, &ctx, &config, guild_id, true).await;
         });
     }
 
@@ -2099,7 +2117,9 @@ impl Player {
 
         let starting = matches!(outcome, Outcome::Played { starting: true });
         if starting {
-            self.start_next(ctx, config, guild_id, timing).await;
+            let mut playback = Playback::hold(self.coordination.busy(guild_id)).await;
+            self.start_next(ctx, config, guild_id, timing, &mut playback)
+                .await;
         } else if matches!(outcome, Outcome::Played { .. }) {
             self.move_dashboard_down(ctx, config, guild_id).await;
         } else {
@@ -2380,7 +2400,6 @@ impl Follower {
             &self.ctx,
             &self.config,
             self.guild_id,
-            None,
             to_bottom,
         )
         .await;
@@ -2407,15 +2426,22 @@ async fn start_playable(
     queue: &Queue,
     mut advanced: Advanced,
     timing: &Timing,
+    playback: &mut Playback,
 ) -> (Option<TrackHandle>, Advanced, Vec<String>) {
     let mut skipped = Vec::new();
     loop {
-        if let Some(handle) = start_track(manager, guild_id, queue, &advanced, timing).await {
+        if let Some(handle) =
+            start_track(manager, guild_id, queue, &advanced, timing, playback).await
+        {
             return (Some(handle), advanced, skipped);
         }
         let Some(failed) = advanced.current.as_ref() else {
             return (None, advanced, skipped);
         };
+        // A Skip or Stop got in while it loaded: not a failure, and theirs to move on from.
+        if !queue.is_current(advanced.generation) {
+            return (None, advanced, skipped);
+        }
         skipped.push(failed.title.clone());
         match queue.skip_failed(advanced.generation) {
             Some(next) => advanced = next,
@@ -2434,6 +2460,7 @@ async fn start_track(
     queue: &Queue,
     advanced: &Advanced,
     timing: &Timing,
+    playback: &mut Playback,
 ) -> Option<TrackHandle> {
     let started = std::time::Instant::now();
     let call = manager.get(guild_id)?;
@@ -2442,7 +2469,14 @@ async fn start_track(
     let song = advanced.current.as_ref()?;
 
     let in_use = queue.in_use();
-    let source = match fetch::resolve(&song.source, &song.url, &in_use, timing).await {
+    playback.release();
+    let source = fetch::resolve(&song.source, &song.url, &in_use, timing).await;
+    playback.reacquire().await;
+    if !queue.is_current(advanced.generation) {
+        tracing::info!(guild_id = %guild_id, title = %song.title, "skipped or stopped while it loaded");
+        return None;
+    }
+    let source = match source {
         Ok(source) => source,
         Err(e) => {
             tracing::warn!(
@@ -2536,14 +2570,13 @@ async fn draw(
     ctx: &SerenityContext,
     config: &Config,
     guild_id: GuildId,
-    page: Option<Page>,
     to_bottom: bool,
 ) {
     // Unordered, a slow now-playing draw could finish before an earlier queue one and be overwritten.
     let lock = board.drawing.get(guild_id);
     let _drawing = lock.lock().await;
     board.refreshes.stop(guild_id);
-    if !paint(board, ctx, config, guild_id, page, to_bottom).await {
+    if !paint(board, ctx, config, guild_id, to_bottom).await {
         return;
     }
     let (timer_board, ctx, config) = (board.clone(), ctx.clone(), config.clone());
@@ -2552,7 +2585,7 @@ async fn draw(
             tokio::time::sleep(REFRESH_EVERY).await;
             let lock = timer_board.drawing.get(guild_id);
             let _drawing = lock.lock().await;
-            if !paint(&timer_board, &ctx, &config, guild_id, None, false).await {
+            if !paint(&timer_board, &ctx, &config, guild_id, false).await {
                 break;
             }
         }
@@ -2569,14 +2602,13 @@ async fn paint(
     ctx: &SerenityContext,
     config: &Config,
     guild_id: GuildId,
-    page: Option<Page>,
     to_bottom: bool,
 ) -> bool {
     let Some(channel) = resolve_alert_channel(ctx, config, guild_id) else {
         return false;
     };
     let dashboards = &board.dashboards;
-    let page = page.unwrap_or_else(|| dashboards.page(guild_id));
+    let page = dashboards.page(guild_id);
     let queue = board.queues.get(guild_id);
     let current = queue.current();
     let paused = queue.is_paused();
@@ -2607,7 +2639,7 @@ async fn paint(
 
     match dashboards.get(guild_id) {
         Some(message_id) if to_bottom && is_buried(ctx, channel, message_id).await => {
-            if !repost(ctx, dashboards, guild_id, channel, message_id, view, page).await {
+            if !repost(ctx, dashboards, guild_id, channel, message_id, view).await {
                 return false;
             }
         }
@@ -2615,19 +2647,19 @@ async fn paint(
             .edit_message(&ctx.http, message_id, view.clone().into_edit())
             .await
         {
-            // Remember the page, or the next song ending flips the queue back.
-            Ok(_) => dashboards.set(guild_id, channel, message_id, page),
+            Ok(_) => {}
             Err(e) => {
                 // Message deleted or access lost: post a new one and delete the old.
                 tracing::warn!(guild_id = %guild_id, error = %format!("{e:#}"), "failed to update the dashboard");
-                dashboards.forget(guild_id);
-                if !repost(ctx, dashboards, guild_id, channel, message_id, view, page).await {
+                if !repost(ctx, dashboards, guild_id, channel, message_id, view).await {
+                    // So the next update posts a new one.
+                    dashboards.forget(guild_id);
                     return false;
                 }
             }
         },
         None => match channel.send_message(&ctx.http, view.into_message()).await {
-            Ok(sent) => dashboards.set(guild_id, channel, sent.id, page),
+            Ok(sent) => dashboards.adopt(guild_id, channel, sent.id, None),
             Err(e) => {
                 tracing::warn!(guild_id = %guild_id, error = %format!("{e:#}"), "failed to post the dashboard");
                 return false;
@@ -2656,11 +2688,10 @@ async fn repost(
     channel: ChannelId,
     old: MessageId,
     view: dashboard::View,
-    page: Page,
 ) -> bool {
     match channel.send_message(&ctx.http, view.into_message()).await {
         Ok(sent) => {
-            dashboards.set(guild_id, channel, sent.id, page);
+            dashboards.adopt(guild_id, channel, sent.id, None);
             if let Err(e) = channel.delete_message(&ctx.http, old).await {
                 tracing::debug!(guild_id = %guild_id, error = %format!("{e:#}"), "the old dashboard could not be deleted");
             }
