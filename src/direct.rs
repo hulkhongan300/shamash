@@ -43,7 +43,7 @@ impl DirectTranscriber {
             .map_err(|e| anyhow::anyhow!("failed to load ASR model {}: {e}", path.display()))?;
 
         // The engine only rejects a bad language at run time; catch it at startup. ISO-639-1 codes.
-        let capabilities = loaded.capabilities();
+        let capabilities = loaded.capabilities()?;
         let languages = usable_languages(language.unwrap_or(""), &capabilities.languages);
         if let (Some(language), true) = (language, languages.is_empty()) {
             anyhow::bail!(
