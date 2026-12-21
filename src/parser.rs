@@ -36,6 +36,7 @@ const PLEASE: &[&[&str]] = &[&["please"], &["por", "favor"]];
 const VERBS: &[&[&str]] = &[
     &["play"],
     &["played"],
+    &["plays"],
     &["put", "on"],
     &["throw", "on"],
     &["toca"],
@@ -45,6 +46,27 @@ const VERBS: &[&[&str]] = &[
     &["poe"],
     &["coloca"],
     &["mete"],
+];
+
+/// Real words starting "play", which are not "play" glued to a title.
+const PLAY_WORDS: &[&str] = &[
+    "plays",
+    "played",
+    "playing",
+    "player",
+    "players",
+    "playlist",
+    "playlists",
+    "playground",
+    "playback",
+    "playstation",
+    "playful",
+    "playoff",
+    "playoffs",
+    "playtime",
+    "playboy",
+    "playbook",
+    "playmate",
 ];
 
 /// A spoken command that controls playback instead of asking for a song.
@@ -168,7 +190,8 @@ fn sounds_like(heard: &str, wake: &str) -> bool {
     let (h, w) = (consonants(heard), consonants(wake));
     w.len() >= 3
         && ends_in_vowel(heard) == ends_in_vowel(wake)
-        && back_vowel(heard) == back_vowel(wake)
+        // "Gravy" keeps groovy's first letter and every consonant, so its vowel may differ.
+        && (back_vowel(heard) == back_vowel(wake) || (h == w && heard.chars().next() == wake.chars().next()))
         && (h == w || h[..] == w[1..] || (h.len() == w.len() && h[1..] == w[1..]))
 }
 
@@ -273,6 +296,24 @@ impl CommandParser {
         after_verb(&words[at + 1..]).map(|request| words.len() - request.len())
     }
 
+    /// The words of normalized `text`, with "play" split off a title the model glued it to after the wake word.
+    fn words<'a>(&self, text: &'a str) -> Vec<&'a str> {
+        let mut words: Vec<&str> = Vec::new();
+        for word in text.split(' ').filter(|w| !w.is_empty()) {
+            match word.strip_prefix(PLAY_VERB) {
+                Some(title)
+                    if !title.is_empty()
+                        && !PLAY_WORDS.contains(&word)
+                        && words.last().is_some_and(|w| self.sounds_like_wake(w)) =>
+                {
+                    words.extend([PLAY_VERB, title]);
+                }
+                _ => words.push(word),
+            }
+        }
+        words
+    }
+
     fn sounds_like_wake(&self, word: &str) -> bool {
         self.wake_words.iter().any(|wake| sounds_like(word, wake))
     }
@@ -325,7 +366,7 @@ impl CommandParser {
     /// Whether the wake model's window holds "<wake word> play", another way to ask, or a control.
     pub fn wakes_on(&self, window: &str) -> bool {
         let text = normalize(window);
-        let words: Vec<&str> = text.split(' ').filter(|w| !w.is_empty()).collect();
+        let words = self.words(&text);
         (0..words.len()).any(|at| self.request_start(&words, at).is_some())
             || self.find_control(window).is_some()
     }
@@ -333,7 +374,7 @@ impl CommandParser {
     /// The words after the first "<wake word> play", or another way to ask, are the request.
     pub fn command(&self, transcript: &str) -> Result<PlayRequest, ParseMiss> {
         let text = normalize(transcript);
-        let words: Vec<&str> = text.split(' ').filter(|w| !w.is_empty()).collect();
+        let words = self.words(&text);
         let Some(start) = (0..words.len()).find_map(|at| self.request_start(&words, at)) else {
             return Err(if words.iter().any(|w| self.is_wake_word(w)) {
                 ParseMiss::NoPlayVerb

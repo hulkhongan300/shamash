@@ -156,6 +156,26 @@ fn a_sound_alike_with_another_vowel_is_not_groovy() {
     }
 }
 
+/// What the models wrote for "groovy play" on clips that were missed.
+#[test]
+fn a_loosely_heard_groovy_play_still_counts() {
+    let parser = parser();
+    for (heard, query) in [
+        ("Ruby plays Shape of You.", "shape of you"),
+        ("Groovy plays shape of you.", "shape of you"),
+        ("Groovy Playbohemian Rhapsody.", "bohemian rhapsody"),
+        ("Okay, Groovy, Playota, California.", "ota california"),
+        ("Okay Gravy Play Hotel California.", "hotel california"),
+    ] {
+        assert!(parser.wakes_on(heard), "the gate missed {heard:?}");
+        assert_eq!(
+            parser.command(heard).map(|r| r.query).as_deref(),
+            Ok(query),
+            "for {heard:?}"
+        );
+    }
+}
+
 /// Rhymes that end differently, or lose "play"; a short wake word stays exact.
 #[test]
 fn conversation_that_rhymes_is_not_a_command() {
@@ -163,7 +183,9 @@ fn conversation_that_rhymes_is_not_a_command() {
     for heard in [
         "Rob played really well",
         "The group played at the festival",
-        "Ruby plays the violin",
+        "He is a brave player",
+        "that was a crappy play",
+        "a groovy playboy",
         "can you replay that part",
         "grab a plate and sit down",
         "I love that movie play it again",

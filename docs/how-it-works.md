@@ -56,7 +56,8 @@ word included.
 Only the wake word followed by a way to ask for a song counts ("play", "could
 you play", "put on"), so "that's so groovy" plays no tone and leaves the music
 alone. Both models are checked by sound, not spelling: the small one spells
-"groovy play" wrong more often than right ("ruby play", "rove played"). See
+"groovy play" wrong more often than right ("ruby play", "rove played"). "Plays"
+and a glued "playbohemian" count too, so "Ruby plays the violin" queues a song. See
 [Choosing wake words](configuration.md#choosing-wake-words).
 
 ## Resolving the request
