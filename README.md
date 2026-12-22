@@ -87,6 +87,8 @@ The slash commands are registered with each server when the bot starts. If
 
 Needs Docker with Compose v2.24 or newer.
 
+> **Warning:** the image needs a CPU with AVX2 (`grep avx2 /proc/cpuinfo` prints something) or the bot crashes; without it, run `docker compose build --build-arg TRANSCRIBE_CMAKE_ARGS=` first.
+
 | GPU | Command |
 | --- | --- |
 | AMD or Intel | `docker compose up -d` |

@@ -3,7 +3,8 @@
 Runs the published image on a Linux machine with Docker and keeps it current:
 every merge to `main` builds `ghcr.io/hulkhongan300/shamash:main` on GitHub,
 and this machine pulls it within about five minutes and restarts the bot.
-Nothing on the machine has to be reachable from outside.
+Nothing on the machine has to be reachable from outside. Its CPU needs AVX2:
+`grep avx2 /proc/cpuinfo` must print something.
 
 ```
 change ──► pull request ──► checks on GitHub

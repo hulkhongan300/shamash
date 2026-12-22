@@ -25,19 +25,16 @@ RUN cargo chef prepare --recipe-path recipe.json
 
 FROM chef AS build
 
-# SOURCE_DATE_EPOCH stops ggml tuning itself for the build machine, which crashes older CPUs; PORTABLE=0 is for a CPU-only box you build on.
-ARG PORTABLE=1
+# A fixed AVX2 build: left alone, ggml tunes itself for the build machine and crashes on others. Set it empty to build for this machine only.
+ARG TRANSCRIBE_CMAKE_ARGS=-DGGML_NATIVE=OFF
 
 COPY --from=plan /src/recipe.json recipe.json
-RUN if [ "$PORTABLE" = "1" ]; then export SOURCE_DATE_EPOCH=0; fi \
- && cargo chef cook --release --locked --recipe-path recipe.json
+RUN cargo chef cook --release --locked --recipe-path recipe.json
 
 COPY . .
 # The commit `/version` reports; declared after the cook so a new commit does not rebuild the dependencies.
 ARG GIT_SHA=
-# The same SOURCE_DATE_EPOCH as the cook, or ggml is built again.
-RUN if [ "$PORTABLE" = "1" ]; then export SOURCE_DATE_EPOCH=0; fi \
- && cargo build --release --locked \
+RUN cargo build --release --locked \
  && cp target/release/shamash /usr/local/bin/shamash
 
 # ---------------------------------------------------------------- tools ----
