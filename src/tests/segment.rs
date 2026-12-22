@@ -7,7 +7,6 @@ impl VoiceDetector for Marked {
     fn score(&mut self, frame: &[f32]) -> f32 {
         if frame[0] != 0.0 { 1.0 } else { 0.0 }
     }
-    fn reset(&mut self) {}
 }
 
 pub(crate) fn segmenter() -> Segmenter {
@@ -85,6 +84,16 @@ fn the_trailing_hangover_is_trimmed() {
     assert!(trailing_quiet <= TAIL_SAMPLES, "{trailing_quiet}");
 }
 
+/// What was trimmed holds the first sound of a speaker who goes straight on.
+#[test]
+fn the_trimmed_end_leads_into_the_next_utterance() {
+    let mut s = segmenter();
+    s.push(&voice(10));
+    s.push(&quiet(HANGOVER_FRAMES));
+    s.push(&voice(ONSET_FRAMES));
+    assert_eq!(s.current().len(), PREROLL_SAMPLES);
+}
+
 #[test]
 fn a_click_is_not_an_utterance() {
     let mut s = segmenter();
@@ -114,6 +123,6 @@ fn odd_sized_pushes_are_reassembled() {
 /// The real detector must at least never call digital silence speech.
 #[test]
 fn earshot_does_not_hear_silence() {
-    let mut s = Segmenter::default();
+    let mut s = Segmenter::new(Box::new(Earshot::default()));
     assert!(s.push(&vec![0.0; SAMPLE_RATE * 2]).is_empty());
 }

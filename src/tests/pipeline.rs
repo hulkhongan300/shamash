@@ -30,6 +30,15 @@ fn an_armed_utterance_is_the_request_without_a_wake_word() {
     assert_eq!(r.artist.as_deref(), Some("tame impala"));
 }
 
+/// Said twice, "groovy play" still waits for the song instead of giving up.
+#[test]
+fn a_repeated_wake_word_keeps_waiting_for_the_request() {
+    assert_eq!(
+        understand(&parser(), "Groovy, play.", true),
+        Understood::WakeOnly
+    );
+}
+
 #[test]
 fn an_armed_control_is_a_control_not_a_song() {
     assert_eq!(

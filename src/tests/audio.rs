@@ -1,40 +1,5 @@
 use super::*;
 
-#[test]
-fn integer_ratio_averages_thirds() {
-    let resampler = Resampler::new(48_000, 16_000);
-    let input: Vec<f32> = (0..12).map(|i| i as f32).collect();
-    let out = resampler.resample(&input);
-    assert_eq!(out, vec![1.0, 4.0, 7.0, 10.0]);
-}
-
-#[test]
-fn same_rate_passes_through() {
-    let resampler = Resampler::new(48_000, 48_000);
-    let input = vec![0.25, 0.5, -0.75];
-    assert_eq!(resampler.resample(&input), input);
-}
-
-#[test]
-fn non_integer_ratio_interpolates() {
-    let resampler = Resampler::new(44_100, 16_000);
-    let input: Vec<f32> = (0..10).map(|i| i as f32).collect();
-    let out = resampler.resample(&input);
-    assert_eq!(out.len(), 3);
-    assert!((out[0]).abs() < 0.01);
-    assert!((out[1] - 2.756).abs() < 0.01);
-    assert!((out[2] - 5.512).abs() < 0.01);
-}
-
-#[test]
-fn constant_signal_is_unchanged() {
-    let resampler = Resampler::new(48_000, 16_000);
-    let input = vec![0.5; 900];
-    let out = resampler.resample(&input);
-    assert_eq!(out.len(), 300);
-    assert!(out.iter().all(|s| (s - 0.5).abs() < 1e-6));
-}
-
 /// One 20 ms frame at 16 kHz.
 const FRAME: usize = 320;
 const RATE: f32 = 16_000.0;

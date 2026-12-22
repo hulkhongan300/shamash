@@ -35,6 +35,17 @@ fn a_notice_escapes_what_it_echoes_back() {
     );
 }
 
+/// An uploader picks the title, so it must not become a link or formatting of the bot's own.
+#[test]
+fn a_title_cannot_inject_a_link_or_formatting() {
+    let evil = named("[Free](https://evil.test) *now*", "", None);
+    let safe = "\\[Free\\](https://evil.test) \\*now\\*";
+    let playing = serde_json::to_value(&dashboard(&evil, None, false, &[], false).embed).unwrap();
+    assert_eq!(playing["title"], safe);
+    let queue = description_of(queue_view(&waiting(&[evil]), None));
+    assert!(queue.contains(safe), "{queue}");
+}
+
 #[test]
 fn a_notice_has_no_buttons() {
     assert!(notice("something went wrong").buttons.is_empty());

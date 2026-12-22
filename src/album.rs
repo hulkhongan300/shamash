@@ -65,7 +65,7 @@ pub enum Settle {
     },
 }
 
-/// Song or album; see the table in the module docs.
+/// Song or album; the table is in docs/how-it-works.md.
 pub fn settle(said: &str, songs: &Resolved, album: Found) -> Settle {
     let Found::One(album) = album else {
         return Settle::Song;

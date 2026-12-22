@@ -252,7 +252,7 @@ pub fn dashboard(
     repeat: bool,
 ) -> View {
     let mut embed = CreateEmbed::new()
-        .title(trim(&song.title, MAX_TITLE))
+        .title(trim(&markdown_escape(&song.title), MAX_TITLE))
         .url(&song.url)
         .thumbnail(song.thumbnail())
         .color(if paused { PAUSED } else { PLAYING });
@@ -490,11 +490,6 @@ pub fn idle_dashboard<'a>(wake_words: impl IntoIterator<Item = &'a String>) -> V
     }
 }
 
-/// The custom id for a dashboard action button.
-pub fn action_id(action: &str) -> String {
-    format!("{PREFIX}:{action}")
-}
-
 /// A short success message; escape names in `markdown` with [`markdown_escape`].
 pub fn info(markdown: &str) -> View {
     View {
@@ -652,7 +647,7 @@ fn plays_label(plays: u64) -> String {
 pub(crate) fn markdown_escape(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for c in text.chars() {
-        if matches!(c, '*' | '_' | '~' | '`' | '|' | '>' | '\\') {
+        if matches!(c, '*' | '_' | '~' | '`' | '|' | '>' | '[' | ']' | '\\') {
             escaped.push('\\');
         }
         escaped.push(c);

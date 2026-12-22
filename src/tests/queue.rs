@@ -255,24 +255,28 @@ fn a_queue_survives_a_poisoned_lock() {
     assert!(queue.push(song("after the panic")));
 }
 #[test]
-fn repeat_plays_a_song_again_when_nothing_is_queued_behind_it() {
+fn repeat_plays_an_ended_song_again_when_nothing_is_queued_behind_it() {
     let queue = Queue::default();
     assert!(queue.push(song("only")));
-    assert!(queue.advance().current.is_some(), "the song is playing");
+    let playing = queue.advance();
     assert!(!queue.is_repeat(), "repeat is off to begin with");
 
     assert!(queue.toggle_repeat(), "toggle turns it on");
-    let now = queue.advance();
-    assert_eq!(
-        now.stopped.expect("stopped song").title,
-        "only",
-        "the song that finished is the one reported as stopped"
-    );
-    assert_eq!(
-        now.current.expect("played again").title,
-        "only",
-        "and it is what plays next"
-    );
+    let now = queue
+        .advance_if_current(playing.generation)
+        .expect("nothing skipped it");
+    assert_eq!(now.stopped.expect("stopped song").title, "only");
+    assert_eq!(now.current.expect("played again").title, "only");
+}
+
+/// Skip and Wrong song mean "not this one", so repeat must not bring it back.
+#[test]
+fn skipping_beats_repeat() {
+    let queue = Queue::default();
+    assert!(queue.toggle_repeat());
+    assert!(queue.push(song("only")));
+    queue.advance();
+    assert_eq!(queue.advance().current, None);
 }
 
 /// Repeat one, not repeat-all: the song only comes back once the list runs down.
@@ -282,17 +286,21 @@ fn repeat_does_not_interrupt_the_queue_behind_the_song() {
     assert!(queue.toggle_repeat());
     assert!(queue.push(song("first")));
     assert!(queue.push(song("second")));
-    queue.advance();
+    let first = queue.advance();
 
-    let now = queue.advance();
-    assert_eq!(now.current.expect("the next song").title, "second");
+    let now = queue
+        .advance_if_current(first.generation)
+        .expect("nothing skipped it");
+    assert_eq!(now.current.as_ref().expect("the next song").title, "second");
     assert_eq!(
         queue.pending(),
         0,
         "the finished song did not jump the queue"
     );
 
-    let now = queue.advance();
+    let now = queue
+        .advance_if_current(now.generation)
+        .expect("nothing skipped it");
     assert_eq!(now.current.expect("repeats last").title, "second");
 }
 
@@ -300,11 +308,13 @@ fn repeat_does_not_interrupt_the_queue_behind_the_song() {
 fn turning_repeat_off_stops_the_song_coming_back() {
     let queue = Queue::default();
     assert!(queue.push(song("only")));
-    queue.advance();
+    let playing = queue.advance();
     assert!(queue.toggle_repeat());
     assert!(!queue.toggle_repeat(), "the second press turns it off");
 
-    let now = queue.advance();
+    let now = queue
+        .advance_if_current(playing.generation)
+        .expect("nothing skipped it");
     assert!(now.current.is_none(), "nothing left to play: {now:?}");
     assert_eq!(queue.pending(), 0);
 }

@@ -1,76 +1,23 @@
 use super::{DEFAULT_LOG, WithoutRtcpNoise};
+use std::sync::{Arc, Mutex};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
 
-/// The directives `DEFAULT_LOG` names, lowercased.
-fn directives() -> Vec<String> {
-    DEFAULT_LOG
-        .split(',')
-        .map(|d| d.trim().to_lowercase())
-        .collect()
-}
-
-/// A typo in `DEFAULT_LOG` would panic at startup via `From<&str>`.
-#[test]
-fn the_default_log_filter_parses() {
-    let _: EnvFilter = DEFAULT_LOG.into();
-    assert!(!directives().is_empty());
-}
-
-#[test]
-fn the_default_log_filter_keeps_the_pipeline_and_the_model_lines() {
-    let d = directives();
-    for target in [
-        "shamash::pipeline",
-        "shamash::direct",
-        "shamash::bot",
-        "shamash::voice",
-    ] {
-        assert!(
-            d.contains(&format!("{target}=info")),
-            "{target} is silenced at info; DEFAULT_LOG is {DEFAULT_LOG}"
-        );
-    }
-}
-
-#[test]
-fn the_default_log_filter_silences_dependency_chatter_but_keeps_warnings() {
-    let d = directives();
-    assert!(
-        d.iter().any(|directive| directive == "warn"),
-        "warnings are not the floor; DEFAULT_LOG is {DEFAULT_LOG}"
-    );
-    for target in ["serenity", "songbird", "reqwest", "hyper"] {
-        assert!(
-            !d.iter().any(|directive| directive.starts_with(target)),
-            "{target} is not silenced at info; DEFAULT_LOG is {DEFAULT_LOG}"
-        );
-    }
-}
-
-/// What the bot prints for `message` warned from songbird's target.
-fn printed_for(message: &str) -> String {
-    use std::sync::{Arc, Mutex};
+/// What the bot prints by default while `log` runs.
+fn printed(log: impl FnOnce()) -> String {
     let buffer = Arc::new(Mutex::new(Vec::<u8>::new()));
     let sink = Arc::clone(&buffer);
-    let writer = move || {
-        let sink = Arc::clone(&sink);
-        MutexWriter(sink)
-    };
-    tracing::subscriber::with_default(
-        tracing_subscriber::registry().with(WithoutRtcpNoise::new(
-            tracing_subscriber::fmt::layer().with_writer(writer),
-        )),
-        || {
-            tracing::warn!(target: "songbird::driver::tasks::udp_rx", "{message}");
-        },
-    );
+    let subscriber = tracing_subscriber::registry()
+        .with(EnvFilter::new(DEFAULT_LOG))
+        .with(WithoutRtcpNoise)
+        .with(tracing_subscriber::fmt::layer().with_writer(move || MutexWriter(Arc::clone(&sink))));
+    tracing::subscriber::with_default(subscriber, log);
     // Not `try_unwrap`: tracing may still hold a clone, which flaked empty.
     let out = buffer.lock().unwrap().clone();
     String::from_utf8_lossy(&out).into_owned()
 }
 
-struct MutexWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+struct MutexWriter(Arc<Mutex<Vec<u8>>>);
 
 impl std::io::Write for MutexWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -80,6 +27,34 @@ impl std::io::Write for MutexWriter {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+}
+
+/// The model download and `VOICE_DIAG` log from modules of their own.
+#[test]
+fn every_module_of_ours_logs_info_by_default() {
+    let printed = printed(|| {
+        tracing::info!(target: "shamash::pipeline", "request heard");
+        tracing::info!(target: "shamash::model", "downloading a model");
+        tracing::info!(target: "shamash::listener", "voice diag");
+    });
+    for line in ["request heard", "downloading a model", "voice diag"] {
+        assert!(printed.contains(line), "{line} is silenced: {printed}");
+    }
+}
+
+#[test]
+fn dependency_chatter_is_silenced_but_its_warnings_are_not() {
+    let printed = printed(|| {
+        tracing::info!(target: "serenity::gateway", "chatter");
+        tracing::warn!(target: "serenity::gateway", "trouble");
+    });
+    assert!(!printed.contains("chatter"), "{printed}");
+    assert!(printed.contains("trouble"), "{printed}");
+}
+
+/// What the bot prints for `message` warned from songbird's target.
+fn printed_for(message: &str) -> String {
+    printed(|| tracing::warn!(target: "songbird::driver::tasks::udp_rx", "{message}"))
 }
 
 #[test]
@@ -107,20 +82,10 @@ fn the_driver_warnings_that_matter_are_still_printed() {
 
 #[test]
 fn our_own_warnings_are_still_printed() {
-    use std::sync::{Arc, Mutex};
-    let buffer = Arc::new(Mutex::new(Vec::<u8>::new()));
-    let sink = Arc::clone(&buffer);
-    tracing::subscriber::with_default(
-        tracing_subscriber::registry().with(WithoutRtcpNoise::new(
-            tracing_subscriber::fmt::layer().with_writer(move || MutexWriter(Arc::clone(&sink))),
-        )),
-        || {
-            tracing::warn!(target: "shamash::pipeline", "RTCP decryption failed: ours");
-        },
-    );
-    let out = buffer.lock().unwrap().clone();
+    let printed =
+        printed(|| tracing::warn!(target: "shamash::pipeline", "RTCP decryption failed: ours"));
     assert!(
-        String::from_utf8_lossy(&out).contains("ours"),
+        printed.contains("ours"),
         "our own event was dropped by songbird's filter"
     );
 }

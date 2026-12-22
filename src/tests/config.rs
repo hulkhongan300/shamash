@@ -18,13 +18,17 @@ fn the_song_memory_path_defaults_and_can_be_switched_off() {
 
 #[test]
 fn parses_csv_wake_words() {
-    let words = split_csv("Shamash, BOT,  ,tveir");
-    assert_eq!(words, vec!["shamash", "bot", "tveir"]);
+    let words = wake_words("Shamash, BOT,  ,tveir");
+    assert_eq!(words, ["shamash", "bot", "tveir"].map(String::from).into());
 }
 
+/// `WAKE_WORDS=` in an `.env` must not leave the bot deaf.
 #[test]
-fn empty_csv_yields_no_wake_words() {
-    assert!(split_csv(" , , ").is_empty());
+fn blank_wake_words_mean_the_default() {
+    let default: HashSet<String> = DEFAULT_WAKE_WORDS.iter().map(|w| w.to_string()).collect();
+    for blank in ["", "  ", " , , "] {
+        assert_eq!(wake_words(blank), default, "{blank:?}");
+    }
 }
 
 #[test]
@@ -101,7 +105,8 @@ fn the_ambiguity_policy_is_case_insensitive_and_asks_on_a_typo() {
     );
     assert_eq!(AmbiguousPolicy::parse(Some("ask")), AmbiguousPolicy::Ask);
     assert_eq!(AmbiguousPolicy::parse(Some("atou")), AmbiguousPolicy::Ask);
-    assert_eq!(AmbiguousPolicy::parse(None), AmbiguousPolicy::Ask);
+    assert_eq!(AmbiguousPolicy::parse(None), AmbiguousPolicy::Popular);
+    assert_eq!(AmbiguousPolicy::parse(Some(" ")), AmbiguousPolicy::Popular);
 }
 
 #[test]

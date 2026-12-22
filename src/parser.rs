@@ -46,7 +46,14 @@ const VERBS: &[&[&str]] = &[
     &["poe"],
     &["coloca"],
     &["mete"],
+    // After "podes" the verb is an infinitive.
+    &["pôr"],
+    &["colocar"],
+    &["meter"],
 ];
+
+/// Portuguese words between the verb and the title: "põe a tocar X", "toca a música X".
+const TITLE_LEADS: &[&[&str]] = &[&["a", "tocar"], &["a", "música"], &["a", "musica"]];
 
 /// Real words starting "play", which are not "play" glued to a title.
 const PLAY_WORDS: &[&str] = &[
@@ -93,8 +100,10 @@ const CONTROLS: &[(&[&str], Control)] = &[
     (&["skip"], Control::Skip),
     (&["skipped"], Control::Skip),
     (&["next"], Control::Skip),
+    (&["skip", "to", "the", "next"], Control::Skip),
     (&["stop"], Control::Stop),
     (&["stopped"], Control::Stop),
+    (&["stop", "playing"], Control::Stop),
     (&["lock"], Control::Lock),
     (&["locked"], Control::Lock),
     (&["unlock"], Control::Unlock),
@@ -107,14 +116,22 @@ const CONTROLS: &[(&[&str], Control)] = &[
     (&["unpause"], Control::Resume),
     (&["un", "pause"], Control::Resume),
     (&["continue"], Control::Resume),
+    (&["continue", "playing"], Control::Resume),
     (&["passa"], Control::Skip),
+    (&["passar"], Control::Skip),
     (&["próxima"], Control::Skip),
     (&["proxima"], Control::Skip),
     (&["salta"], Control::Skip),
+    (&["saltar"], Control::Skip),
     (&["para"], Control::Stop),
     (&["pára"], Control::Stop),
+    (&["parar"], Control::Stop),
+    (&["para", "de", "tocar"], Control::Stop),
+    (&["parar", "de", "tocar"], Control::Stop),
     (&["pausa"], Control::Pause),
+    (&["pausar"], Control::Pause),
     (&["continua"], Control::Resume),
+    (&["continuar"], Control::Resume),
     (&["version"], Control::Version),
     (&["your", "version"], Control::Version),
     (&["what", "version"], Control::Version),
@@ -129,54 +146,66 @@ const CONTROLS: &[(&[&str], Control)] = &[
     ),
 ];
 
-/// Words that may end a control, longest first: "skip this song", "stop the music", "next one".
-const TAILS: &[&[&str]] = &[
-    &["this", "song"],
-    &["the", "song"],
-    &["this", "one"],
-    &["the", "music"],
-    &["à", "frente"],
-    &["a", "frente"],
-    &["esta", "música"],
-    &["essa", "música"],
-    &["a", "música"],
-    &["por", "favor"],
-    &["song"],
-    &["one"],
-    &["music"],
-    &["it"],
-    &["please"],
+/// What a play verb asks for that is no title: "play the next song", "põe em pausa".
+const PLAY_CONTROLS: &[(&[&str], Control)] = &[
+    (&["next"], Control::Skip),
+    (&["the", "next"], Control::Skip),
+    (&["a", "próxima"], Control::Skip),
+    (&["a", "proxima"], Control::Skip),
+    (&["em", "pausa"], Control::Pause),
 ];
 
-/// `words` without a leading "[could you] [please]".
+/// Words that may follow a control: "skip this song", "stop the music please", "passa à frente".
+const TAILS: &[&str] = &[
+    "this", "that", "the", "song", "track", "one", "music", "it", "please", "a", "à", "frente",
+    "esta", "essa", "música", "musica", "canção", "por", "favor",
+];
+
+/// `words` without a leading "[please] [could you] [please]".
 fn after_ask<'a>(words: &'a [&'a str]) -> &'a [&'a str] {
-    let words = ASKS
+    [PLEASE, ASKS, PLEASE]
         .iter()
-        .find_map(|ask| words.strip_prefix(*ask))
-        .unwrap_or(words);
-    PLEASE
+        .fold(words, |words, openers| after_any(words, openers))
+}
+
+/// `words` without the first of `openers` they start with.
+fn after_any<'a>(words: &'a [&'a str], openers: &[&[&'a str]]) -> &'a [&'a str] {
+    openers
         .iter()
-        .find_map(|please| words.strip_prefix(*please))
+        .find_map(|opener| words.strip_prefix(*opener))
         .unwrap_or(words)
 }
 
-/// What follows "[could you] [please] <verb>" at the start of `words`, if a verb is there.
+/// What follows "[please] [could you] [please] <verb>" at the start of `words`, if a verb is there.
 fn after_verb<'a>(words: &'a [&'a str]) -> Option<&'a [&'a str]> {
     let words = after_ask(words);
-    VERBS.iter().find_map(|verb| words.strip_prefix(*verb))
+    let rest = VERBS.iter().find_map(|verb| words.strip_prefix(*verb))?;
+    let title = after_any(rest, TITLE_LEADS);
+    Some(if title.is_empty() { rest } else { title })
 }
 
-/// The control when `words` are exactly "[could you] [please] <control> [tail]", so chatter can't trigger one.
-fn control_word(words: &[&str]) -> Option<Control> {
-    let words = after_ask(words);
-    let words = TAILS
-        .iter()
-        .find_map(|tail| words.strip_suffix(*tail))
-        .unwrap_or(words);
-    CONTROLS
-        .iter()
-        .find(|(said, _)| words == *said)
-        .map(|(_, control)| *control)
+/// The control when `words` are exactly "[could you] [please] <control> [tails]", so chatter can't trigger one.
+fn control_word(words: &[&str], inflected: bool) -> Option<Control> {
+    let mut words = after_ask(words);
+    loop {
+        let control = CONTROLS
+            .iter()
+            .find(|(said, _)| words == *said && (inflected || !said[0].ends_with("ed")));
+        let play_control = || {
+            VERBS.iter().find_map(|verb| {
+                let asked = words.strip_prefix(*verb)?;
+                PLAY_CONTROLS.iter().find(|(said, _)| asked == *said)
+            })
+        };
+        if let Some((_, control)) = control.or_else(play_control) {
+            return Some(*control);
+        }
+        let (last, rest) = words.split_last()?;
+        if !TAILS.contains(last) {
+            return None;
+        }
+        words = rest;
+    }
 }
 
 /// Whether `heard` could be a model's spelling of `wake`, compared by consonants since models drop the first one.
@@ -214,30 +243,16 @@ fn consonants(word: &str) -> Vec<char> {
     out
 }
 
-/// Spoken asides Whisper appends after the request ("look at me. come on").
-const TRAILING_ASIDES: &[&str] = &["come on"];
-
-/// Drops a trailing aside only at a word boundary ("welcome on" stays).
-fn without_trailing_aside(text: &str) -> &str {
-    let mut text = text.trim_end();
-    loop {
-        let mut stripped = None;
-        for aside in TRAILING_ASIDES {
-            if let Some(prefix) = text.strip_suffix(aside)
-                && prefix.ends_with(' ')
-            {
-                let rest = prefix.trim_end();
-                if !rest.is_empty() {
-                    stripped = Some(rest);
-                    break;
-                }
-            }
-        }
-        match stripped {
-            Some(rest) => text = rest,
-            None => return text,
-        }
+/// Drops a trailing "Come on." that is its own sentence, which Whisper adds; a title may end in the words.
+fn without_trailing_aside(mut text: &str) -> &str {
+    while let Some((rest, last)) = text
+        .trim_end_matches(|c: char| !c.is_alphanumeric())
+        .rsplit_once(['.', '!', '?'])
+        && last.trim().eq_ignore_ascii_case("come on")
+    {
+        text = rest;
     }
+    text
 }
 
 /// Why a transcript did not yield a play request.
@@ -278,19 +293,14 @@ impl CommandParser {
         }
     }
 
-    /// The wake words this parser accepts.
-    pub fn wake_words(&self) -> &HashSet<String> {
-        &self.wake_words
-    }
-
     /// Whether `word` is one of the configured wake words, heard exactly.
-    pub fn is_wake_word(&self, word: &str) -> bool {
+    fn is_wake_word(&self, word: &str) -> bool {
         self.wake_words.contains(word)
     }
 
-    /// Where the request starts if `words[at]` sounds like a wake word and a verb follows; by sound, as models mangle the "g".
+    /// Where the request starts if `words[at]` sounds like a wake word and a verb and title follow; by sound, as models mangle the "g".
     fn request_start(&self, words: &[&str], at: usize) -> Option<usize> {
-        if !self.sounds_like_wake(words[at]) {
+        if !self.sounds_like_wake(words[at]) || control_word(&words[at + 1..], true).is_some() {
             return None;
         }
         after_verb(&words[at + 1..]).map(|request| words.len() - request.len())
@@ -318,25 +328,23 @@ impl CommandParser {
         self.wake_words.iter().any(|wake| sounds_like(word, wake))
     }
 
-    /// The first "<wake word> <control>" in `text`, matched by sound like a request.
-    fn find_control(&self, text: &str) -> Option<Control> {
+    /// The first "<wake word> <control>" in `text`; `exact` wants "stopped" and the like after the wake word itself, not a sound-alike.
+    fn find_control(&self, text: &str, exact: bool) -> Option<Control> {
         let text = normalize(text);
-        let words: Vec<&str> = text.split(' ').filter(|w| !w.is_empty()).collect();
-        (0..words.len()).find_map(|at| {
-            self.sounds_like_wake(words[at])
-                .then(|| control_word(&words[at + 1..]))
-                .flatten()
-        })
+        let words = self.words(&text);
+        (0..words.len())
+            .filter(|&at| self.sounds_like_wake(words[at]))
+            .find_map(|at| control_word(&words[at + 1..], !exact || self.is_wake_word(words[at])))
     }
 
-    /// The control in the request model's "groovy skip", "groovy stop" and so on.
+    /// The control in the request model's "groovy skip", "groovy stop" and so on; "Robbie stopped" is chatter.
     pub fn control(&self, transcript: &str) -> Option<Control> {
-        self.find_control(transcript)
+        self.find_control(transcript, true)
     }
 
     /// Whether the wake model's window holds "<wake word> unlock", the one command heard while locked.
     pub fn unlocks_on(&self, window: &str) -> bool {
-        self.find_control(window) == Some(Control::Unlock)
+        self.find_control(window, false) == Some(Control::Unlock)
     }
 
     /// The request in "<wake word> play <request>", or `None`.
@@ -368,7 +376,7 @@ impl CommandParser {
         let text = normalize(window);
         let words = self.words(&text);
         (0..words.len()).any(|at| self.request_start(&words, at).is_some())
-            || self.find_control(window).is_some()
+            || self.find_control(window, false).is_some()
     }
 
     /// The words after the first "<wake word> play", or another way to ask, are the request.
@@ -396,11 +404,6 @@ impl CommandParser {
         let rest = &words[skip..];
         build_request(&after_verb(rest).unwrap_or(rest).join(" "))
     }
-
-    /// Builds a request from text spoken after a "play" that was already heard.
-    pub fn request_from_query(&self, text: &str) -> Option<PlayRequest> {
-        typed_request(text)
-    }
 }
 
 /// Parses a bare typed request, cleaned like a spoken one so song memory keys match.
@@ -408,9 +411,9 @@ pub fn typed_request(text: &str) -> Option<PlayRequest> {
     build_request(&normalize(text))
 }
 
-/// What follows an "and" that surely starts another song: "and then", "and also", "and play".
+/// What follows an "and" that surely starts another song: "and then", "and also", "and play", "e depois".
 fn next_song<'a>(words: &'a [&'a str]) -> Option<&'a [&'a str]> {
-    let linked = ["then", "also"]
+    let linked = ["then", "also", "depois"]
         .iter()
         .find_map(|w| words.strip_prefix(&[*w]));
     after_verb(linked.unwrap_or(words)).or(linked)
@@ -423,8 +426,14 @@ pub fn songs(query: &str, every: bool) -> Vec<PlayRequest> {
     let (mut start, mut at) = (0, 0);
     while at < words.len() {
         let rest = &words[at + 1..];
-        match next_song(rest).or(every.then_some(rest)) {
-            Some(next) if words[at] == "and" => {
+        let next = match words[at] {
+            "and" => next_song(rest).or(every.then_some(rest)),
+            "e" => next_song(rest),
+            _ => None,
+        };
+        match next {
+            // "Now and Then by The Beatles": what is left of the title is its artist, not a song.
+            Some(next) if next.first() != Some(&"by") || next.len() == rest.len() => {
                 parts.push(&words[start..at]);
                 start = words.len() - next.len();
                 at = start;
@@ -488,7 +497,7 @@ pub fn album_request(request: &PlayRequest) -> Option<PlayRequest> {
 
 /// Turns the text after "play" into a request, or `None` if there is none.
 fn build_request(rest: &str) -> Option<PlayRequest> {
-    let rest = without_trailing_aside(rest.trim());
+    let rest = rest.trim();
     if rest.is_empty() {
         return None;
     }
@@ -550,9 +559,9 @@ pub fn readings(phrase: &str) -> Vec<(Option<String>, Option<String>)> {
     out
 }
 
-/// Lowercases and strips punctuation, collapsing whitespace.
+/// Lowercases and strips punctuation and a trailing aside, collapsing whitespace.
 fn normalize(text: &str) -> String {
-    let filtered: String = text
+    let filtered: String = without_trailing_aside(text)
         .chars()
         .flat_map(char::to_lowercase)
         .filter(|c| c.is_alphanumeric() || c.is_whitespace())

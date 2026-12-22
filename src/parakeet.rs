@@ -65,31 +65,30 @@ impl HandyTranscriber {
             );
         }
 
-        // A crash report can precede the JSON, so take the last line that parses.
         let stdout = String::from_utf8_lossy(&output.stdout);
-        for line in stdout.lines().rev() {
-            if let Ok(parsed) = serde_json::from_str::<HandyOutput>(line) {
-                return Ok(parsed);
-            }
-        }
-
-        anyhow::bail!(
-            "{} printed no usable JSON; stdout was: {}",
-            self.program,
-            stdout.trim()
-        )
+        last_output(&stdout).with_context(|| {
+            format!(
+                "{} printed no usable JSON; stdout was: {}",
+                self.program,
+                stdout.trim()
+            )
+        })
     }
 }
 
-impl Transcriber for HandyTranscriber {
-    fn sample_rate(&self) -> u32 {
-        16_000
-    }
+/// The last line that parses, as a crash report can precede the JSON.
+fn last_output(stdout: &str) -> Option<HandyOutput> {
+    stdout
+        .lines()
+        .rev()
+        .find_map(|line| serde_json::from_str(line).ok())
+}
 
+impl Transcriber for HandyTranscriber {
     fn transcribe(&self, samples: &[f32]) -> anyhow::Result<String> {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
 
-        let wav = wav::write(samples, self.sample_rate());
+        let wav = wav::write(samples, 16_000);
         let path = temp_wav_path();
         std::fs::write(&path, &wav)
             .with_context(|| format!("failed to write {}", path.display()))?;

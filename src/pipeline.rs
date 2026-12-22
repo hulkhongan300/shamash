@@ -2,8 +2,9 @@ use crate::config::Config;
 use crate::listener::Speakers;
 use crate::llm;
 use crate::parser::{CommandParser, Control, ParseMiss, PlayRequest};
-use crate::player::{Player, Tone};
+use crate::player::{Lookup, Player, Spoken, Tone};
 use crate::state::{HttpClientKey, ListenLock};
+use crate::timing::Timing;
 use crate::voice::VoiceService;
 use crate::wake::{ARM_TTL, Armed, BigModels, Heard, Ssrc};
 use serenity::model::id::GuildId;
@@ -11,7 +12,7 @@ use serenity::prelude::Context as SerenityContext;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
-use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::unbounded_channel;
 
 /// What a transcribed utterance turned out to be.
 #[derive(Debug, PartialEq)]
@@ -28,11 +29,11 @@ pub enum Understood {
 
 /// Parses the larger model's transcript; `armed` means it follows a bare wake word.
 pub fn understand(parser: &CommandParser, transcript: &str, armed: bool) -> Understood {
-    if armed && parser.control(transcript).is_none() {
-        return match parser.armed_request(transcript) {
-            Some(request) => Understood::Request(request),
-            None => Understood::Nothing(Some(ParseMiss::EmptyRequest)),
-        };
+    if armed
+        && parser.control(transcript).is_none()
+        && let Some(request) = parser.armed_request(transcript)
+    {
+        return Understood::Request(request);
     }
     match parser.command(transcript) {
         Ok(request) => Understood::Request(request),
@@ -42,6 +43,16 @@ pub fn understand(parser: &CommandParser, transcript: &str, armed: bool) -> Unde
             None => Understood::Nothing(Some(miss)),
         },
     }
+}
+
+/// A spoken request waiting its turn to be looked up and queued.
+struct Job {
+    request: PlayRequest,
+    transcript: String,
+    user: String,
+    /// From [`Player::ticket`] when it was heard.
+    ticket: u64,
+    timing: Timing,
 }
 
 /// Turns what [`crate::wake`] hears into acknowledgements and songs.
@@ -77,31 +88,55 @@ impl ListenerPipeline {
         }
     }
 
-    /// Starts the in-order handler task and returns its inbox.
+    /// Starts the handler tasks and returns what the wake gate calls with each thing it hears.
     pub fn start(
         self: Arc<Self>,
         ctx: SerenityContext,
         config: Config,
         guild_id: GuildId,
-    ) -> UnboundedSender<Heard> {
-        let (tx, mut rx) = unbounded_channel::<Heard>();
+    ) -> impl Fn(Heard) + Send + 'static {
+        let (tx, mut heard) = unbounded_channel::<Heard>();
+        let (jobs, mut waiting) = unbounded_channel::<Job>();
+
+        // Songs load on their own task, in order, so "groovy stop" is heard while one is loading.
+        let (this, song_ctx, song_config) = (Arc::clone(&self), ctx.clone(), config.clone());
         tokio::spawn(async move {
-            while let Some(heard) = rx.recv().await {
+            while let Some(job) = waiting.recv().await {
+                this.play(&song_ctx, &song_config, guild_id, job).await;
+            }
+        });
+
+        let this = Arc::clone(&self);
+        tokio::spawn(async move {
+            while let Some(heard) = heard.recv().await {
                 match heard {
-                    Heard::Wake { ssrc } => self.handle_wake(guild_id, ssrc),
-                    Heard::Utterance {
-                        ssrc, audio, armed, ..
-                    } => {
-                        self.handle_utterance(&ctx, &config, guild_id, ssrc, audio, armed)
-                            .await
+                    // Again, in order: the same speaker's last utterance may just have unducked.
+                    Heard::Wake { ssrc } => this.player.duck(guild_id, ssrc, true),
+                    Heard::Utterance { ssrc, audio, armed } => {
+                        let (keep_ducked, job) = this
+                            .handle_utterance(&ctx, &config, guild_id, ssrc, audio, armed)
+                            .await;
+                        if !keep_ducked {
+                            this.player.duck(guild_id, ssrc, false);
+                        }
+                        if let Some(job) = job {
+                            let _ = jobs.send(job);
+                        }
                     }
                 }
             }
         });
-        tx
+
+        move |heard| {
+            // Acknowledged at once, not behind somebody else's transcription.
+            if let Heard::Wake { ssrc } = heard {
+                self.handle_wake(guild_id, ssrc);
+            }
+            let _ = tx.send(heard);
+        }
     }
 
-    /// Ducks synchronously so the next utterance can't unduck first; the tone runs on its own task.
+    /// Ducks and plays the wake tone, warming the larger model while the speaker is still talking.
     fn handle_wake(self: &Arc<Self>, guild_id: GuildId, ssrc: Ssrc) {
         self.player.duck(guild_id, ssrc, true);
         let this = Arc::clone(self);
@@ -109,14 +144,16 @@ impl ListenerPipeline {
             if let Err(e) = this.player.acknowledge(guild_id, Tone::Wake).await {
                 tracing::warn!(guild_id = %guild_id, error = %format!("{e:#}"), "wake tone failed");
             }
-            // Warm the larger model while the speaker is still talking.
-            let models = Arc::clone(&this.models);
-            if let Ok(Err(e)) = tokio::task::spawn_blocking(move || models.get_or_load()).await {
+        });
+        let models = Arc::clone(&self.models);
+        tokio::task::spawn_blocking(move || {
+            if let Err(e) = models.get_or_load() {
                 tracing::error!(guild_id = %guild_id, error = %format!("{e:#}"), "could not load the larger model");
             }
         });
     }
 
+    /// Acts on one utterance; returns whether to stay ducked (only while the speaker is armed) and the song asked for.
     async fn handle_utterance(
         self: &Arc<Self>,
         ctx: &SerenityContext,
@@ -125,31 +162,12 @@ impl ListenerPipeline {
         ssrc: Ssrc,
         audio: Vec<f32>,
         armed: bool,
-    ) {
-        let timing = crate::timing::Timing::default();
-        let keep_ducked = self
-            .handle_utterance_timed(ctx, config, guild_id, ssrc, audio, armed, &timing)
-            .await;
-        if !keep_ducked {
-            self.player.duck(guild_id, ssrc, false);
-        }
-        timing.log("voice");
-    }
-
-    /// Returns whether to stay ducked (only while the speaker is armed).
-    #[allow(clippy::too_many_arguments)]
-    async fn handle_utterance_timed(
-        self: &Arc<Self>,
-        ctx: &SerenityContext,
-        config: &Config,
-        guild_id: GuildId,
-        ssrc: Ssrc,
-        audio: Vec<f32>,
-        armed: bool,
-        timing: &crate::timing::Timing,
-    ) -> bool {
-        let Some(transcript) = self.transcribe(guild_id, audio, timing).await else {
-            return false;
+    ) -> (bool, Option<Job>) {
+        let timing = Timing::default();
+        // Before transcribing, so a Stop pressed meanwhile counts.
+        let ticket = self.player.ticket(guild_id);
+        let Some(transcript) = self.transcribe(guild_id, audio, &timing).await else {
+            return (false, None);
         };
         let user = self.speakers.user(ssrc).map(|u| u.to_string());
         let user = user.as_deref().unwrap_or("unknown");
@@ -161,82 +179,107 @@ impl ListenerPipeline {
                 self.control(ctx, config, guild_id, Control::Unlock, user)
                     .await;
             }
-            return false;
+            return (false, None);
         }
 
         if transcript.trim().is_empty() {
             self.muted_utterances.fetch_add(1, Ordering::Relaxed);
             tracing::debug!(guild_id = %guild_id, user, "heard an utterance but no words in it");
-            return false;
+            return (false, None);
         }
         let skipped = self.muted_utterances.swap(0, Ordering::Relaxed);
         tracing::info!(guild_id = %guild_id, user, transcript = %transcript, armed, skipped, "request heard");
 
-        let request = match understand(&self.parser, &transcript, armed) {
-            Understood::Request(request) => request,
+        match understand(&self.parser, &transcript, armed) {
+            Understood::Request(request) => {
+                let job = Job {
+                    request,
+                    user: user.to_string(),
+                    transcript,
+                    ticket,
+                    timing,
+                };
+                (false, Some(job))
+            }
             Understood::WakeOnly => {
                 self.arm(guild_id, ssrc);
-                return true;
+                (true, None)
             }
             Understood::Control(control) => {
                 self.control(ctx, config, guild_id, control, user).await;
-                return false;
+                (false, None)
             }
             Understood::Nothing(miss) => {
                 // The false-wake log line.
                 let reason = miss.map_or_else(|| "no request".to_string(), |m| m.to_string());
                 tracing::info!(guild_id = %guild_id, user, transcript = %transcript, armed, reason, "woke, but heard no request");
-                return false;
+                (false, None)
             }
-        };
-
-        // Unduck before the lookup, not after.
-        self.player.duck(guild_id, ssrc, false);
-        let songs = self.songs(guild_id, request, timing).await;
-        // The rewrite reads the whole transcript, so it only fits a single song.
-        let rewritten = match songs.len() {
-            1 => self
-                .rewrite(ctx, config, guild_id, &transcript, timing)
-                .await
-                .and_then(|text| self.parser.strip_command(&text)),
-            _ => None,
-        };
-        if let Some(rewritten) = &rewritten {
-            tracing::info!(guild_id = %guild_id, rewrite = %rewritten, "the transcript rewrite is a second candidate for this request");
         }
-        // In order: the first starts playing and the rest queue behind it.
+    }
+
+    /// Plays the song or songs one request asked for, in order.
+    async fn play(&self, ctx: &SerenityContext, config: &Config, guild_id: GuildId, job: Job) {
+        let Job {
+            request,
+            transcript,
+            user,
+            ticket,
+            timing,
+        } = job;
+        let (songs, mut lookup) = self.songs(guild_id, request, &timing).await;
         for request in &songs {
             tracing::info!(guild_id = %guild_id, user, request = %request.query, songs = songs.len(), "playing a request");
+            // Only awaited when the words as heard match nothing.
+            let rewrite = async {
+                // The rewrite reads the whole transcript, so it only fits a single song.
+                if songs.len() > 1 {
+                    return None;
+                }
+                self.rewrite(ctx, config, guild_id, &transcript, &timing)
+                    .await
+            };
+            let spoken = Spoken {
+                request,
+                lookup: lookup.take(),
+                ticket,
+            };
             if let Err(e) = self
                 .player
-                .play(ctx, config, guild_id, request, rewritten.as_deref(), timing)
+                .play(ctx, config, guild_id, spoken, rewrite, &timing)
                 .await
             {
                 tracing::warn!(guild_id = %guild_id, error = %format!("{e:#}"), "playback failed");
             }
         }
-        false
+        timing.log("voice");
     }
 
-    /// The songs in one request: "x and play y" always splits, a bare "and" only if the whole phrase isn't one song.
+    /// The songs in one request: "x and play y" always splits, a bare "and" only if the whole phrase names nothing.
     async fn songs(
         &self,
         guild_id: GuildId,
         request: PlayRequest,
-        timing: &crate::timing::Timing,
-    ) -> Vec<PlayRequest> {
+        timing: &Timing,
+    ) -> (Vec<PlayRequest>, Option<Lookup>) {
         let sure = crate::parser::songs(&request.query, false);
         if sure.len() > 1 {
-            return sure;
+            return (sure, None);
         }
         let every = crate::parser::songs(&request.query, true);
-        if every.len() < 2
-            || crate::parser::album_request(&request).is_some()
-            || self.player.is_one_song(guild_id, &request, timing).await
-        {
-            return vec![request];
+        if every.len() < 2 || crate::parser::album_request(&request).is_some() {
+            return (vec![request], None);
         }
-        every
+        let no_rewrite = std::future::ready(None);
+        let whole = self
+            .player
+            .look_up(guild_id, &request, no_rewrite, timing)
+            .await;
+        if whole.found() {
+            (vec![request], Some(whole))
+        } else {
+            (every, None)
+        }
     }
 
     /// Carries out a spoken control the way its slash command or button would.
@@ -250,12 +293,14 @@ impl ListenerPipeline {
     ) {
         tracing::info!(guild_id = %guild_id, user, ?control, "voice control");
         match control {
-            Control::Skip => self.player.skip(ctx, config, guild_id).await,
+            Control::Skip => {
+                // On its own task: the next song may take a while to load, and Stop must still be heard.
+                let (player, ctx, config) = (self.player.clone(), ctx.clone(), config.clone());
+                tokio::spawn(async move { player.skip(&ctx, &config, guild_id).await });
+            }
             Control::Stop => {
-                self.player.release_duck(guild_id);
-                self.player.stop(ctx, config, guild_id).await;
                 let left = match VoiceService::from_ctx(ctx).await {
-                    Ok(service) => service.stop(guild_id).await,
+                    Ok(service) => service.stop(ctx, guild_id).await,
                     Err(e) => Err(e),
                 };
                 if let Err(e) = left {
@@ -276,7 +321,7 @@ impl ListenerPipeline {
             }
             Control::Pause | Control::Resume => {
                 let paused = control == Control::Pause;
-                if self.player.set_paused(guild_id, paused).await.is_none() {
+                if self.player.set_paused(guild_id, paused).is_none() {
                     tracing::info!(guild_id = %guild_id, "nothing to pause");
                 }
                 self.player.draw_dashboard(ctx, config, guild_id).await;
@@ -305,7 +350,7 @@ impl ListenerPipeline {
         &self,
         guild_id: GuildId,
         audio: Vec<f32>,
-        timing: &crate::timing::Timing,
+        timing: &Timing,
     ) -> Option<String> {
         let models = Arc::clone(&self.models);
         let inferring = Instant::now();
@@ -336,7 +381,7 @@ impl ListenerPipeline {
         config: &Config,
         guild_id: GuildId,
         transcript: &str,
-        timing: &crate::timing::Timing,
+        timing: &Timing,
     ) -> Option<String> {
         let endpoint = config.llm_endpoint.as_deref()?;
         let http = {
@@ -346,14 +391,15 @@ impl ListenerPipeline {
         let rewriting = Instant::now();
         let reply = llm::rewrite(&http, endpoint, &config.llm_model, transcript).await;
         timing.record("llm_rewrite", rewriting.elapsed());
-        match reply {
-            Ok(Some(rewritten)) => Some(rewritten),
-            Ok(None) => None,
+        let rewritten = match reply {
+            Ok(rewritten) => self.parser.strip_command(&rewritten?)?,
             Err(e) => {
                 tracing::warn!(guild_id = %guild_id, error = %format!("{e:#}"), "the transcript rewrite failed");
-                None
+                return None;
             }
-        }
+        };
+        tracing::info!(guild_id = %guild_id, rewrite = %rewritten, "trying the transcript rewrite");
+        Some(rewritten)
     }
 }
 

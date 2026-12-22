@@ -7,12 +7,6 @@ fn the_transcriber_is_send_and_sync() {
     assert_send_sync::<DirectTranscriber>();
 }
 
-#[test]
-fn empty_audio_transcribes_to_nothing() {
-    // A real model needs a GGUF on disk, so only the pre-session guard is checked.
-    assert!(model::DEFAULT_MODEL_ID.ends_with(".gguf"));
-}
-
 fn whisper_languages() -> Vec<String> {
     ["en", "pt", "es", "fr"]
         .iter()

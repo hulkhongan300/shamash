@@ -43,27 +43,29 @@ fn an_existing_path_is_returned_unchanged() {
     assert_eq!(resolve(path.to_str().unwrap()).unwrap(), path);
 }
 
+/// `refs/main` picks among the snapshots, not their order.
 #[test]
 fn a_catalogue_id_becomes_a_hugging_face_cache_path() {
-    let cache = hf_cache_dir().join("models--handy-computer--demo-gguf");
-    let snapshot = cache.join("snapshots/abc123");
-    std::fs::create_dir_all(&snapshot).unwrap();
-    std::fs::write(snapshot.join("demo-Q8_0.gguf"), b"x").unwrap();
-    // SAFETY: single-threaded test process; no other test mutates HF_HOME.
-    unsafe { std::env::set_var("HF_HOME", hf_cache_dir().parent().unwrap()) };
+    let cache = std::env::temp_dir().join(format!("shamash-id-{}", std::process::id()));
+    let repo = cache.join("models--handy-computer--demo-gguf");
+    for revision in ["abc", "def"] {
+        let snapshot = repo.join("snapshots").join(revision);
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::fs::write(snapshot.join("demo-Q8_0.gguf"), b"x").unwrap();
+    }
+    std::fs::create_dir_all(repo.join("refs")).unwrap();
+    std::fs::write(repo.join("refs/main"), "def\n").unwrap();
 
-    let found = resolve("handy-computer/demo-gguf/demo-Q8_0.gguf").unwrap();
-    assert!(found.ends_with("demo-Q8_0.gguf"), "got {found:?}");
-    assert!(found.is_file());
-
-    std::fs::remove_dir_all(&cache).ok();
+    let found = resolve_in(&cache, "handy-computer/demo-gguf/demo-Q8_0.gguf");
+    std::fs::remove_dir_all(&cache).unwrap();
+    assert_eq!(found.unwrap(), repo.join("snapshots/def/demo-Q8_0.gguf"));
 }
 
 #[test]
 fn a_missing_model_names_the_cache_it_looked_in() {
-    let err = resolve("handy-computer/not-a-real-repo-gguf/nope-Q8_0.gguf")
+    let err = resolve_in(Path::new("/no/such/cache"), "org/repo/nope-Q8_0.gguf")
         .unwrap_err()
         .to_string();
     assert!(err.contains("could not find model"), "got {err}");
-    assert!(err.contains(".cache/huggingface"), "got {err}");
+    assert!(err.contains("/no/such/cache"), "got {err}");
 }

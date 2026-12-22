@@ -100,37 +100,12 @@ impl VoiceService {
             let mut handler = call.lock().await;
             // A rejoin reuses the call; without this each rejoin adds another receiver.
             handler.remove_all_global_events();
+            // Whoever was mid-sentence to the old receiver never finishes for the new one.
+            player.release_duck(guild_id);
             handler.add_global_event(CoreEvent::VoiceTick.into(), VoiceTickHandler::new(tx));
             handler.add_global_event(
                 CoreEvent::SpeakingStateUpdate.into(),
                 SpeakingHandler(speakers.clone()),
-            );
-        }
-
-        // join() returns once the gateway request is sent; wait for the real connection.
-        let mut connected = false;
-        for _ in 0..50 {
-            if call.lock().await.current_connection().is_some() {
-                connected = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-        {
-            let handler = call.lock().await;
-            tracing::info!(
-                guild_id = %guild_id,
-                deaf = handler.is_deaf(),
-                mute = handler.is_mute(),
-                voice_server = if connected { "connected" } else { "NOT CONNECTED after 10s" },
-                "joined the voice channel"
-            );
-        }
-        if !connected {
-            tracing::error!(
-                guild_id = %guild_id,
-                "no audio can arrive while the voice server connection is missing; \
-                 set RUST_LOG=shamash=debug for the reason"
             );
         }
 
@@ -145,7 +120,7 @@ impl VoiceService {
             speakers,
             lock.clone(),
         ));
-        let inbox = pipeline.start(ctx.clone(), self.config.clone(), guild_id);
+        let on_heard = pipeline.start(ctx.clone(), self.config.clone(), guild_id);
 
         let mut wake_words: Vec<&str> = self.config.wake_words.iter().map(String::as_str).collect();
         wake_words.sort_unstable();
@@ -160,9 +135,7 @@ impl VoiceService {
             gate,
             rx,
             move || lock.is_locked(guild_id),
-            move |heard| {
-                let _ = inbox.send(heard);
-            },
+            on_heard,
         ));
         Ok(())
     }
@@ -250,12 +223,7 @@ impl VoiceService {
             return Ok(());
         }
         tracing::info!(guild_id = %guild_id, "nobody is left in the voice channel; leaving");
-        let player = ctx.data.read().await.get::<PlayerKey>().cloned();
-        if let Some(player) = player {
-            player.release_duck(guild_id);
-            player.stop(ctx, &self.config, guild_id).await;
-        }
-        self.stop(guild_id).await
+        self.stop(ctx, guild_id).await.map(|_| ())
     }
 
     /// `in_target`: people in the configured channel; `here`: people in the bot's channel, if connected.
@@ -292,6 +260,8 @@ impl VoiceService {
                 }
             }
         }
+        // A failed join still counts as being in the channel to songbird, which would block every later try.
+        let _ = self.manager.remove(guild_id).await;
         Err(last.expect("at least one join attempt is always made"))
     }
 
@@ -302,14 +272,14 @@ impl VoiceService {
         guild_id: GuildId,
         user_id: UserId,
     ) -> bool {
-        let target = ChannelId::new(self.config.voice_channel_id);
-        let channel = ctx.cache.guild(guild_id).and_then(|guild| {
-            guild
-                .voice_states
-                .get(&user_id)
-                .and_then(|state| state.channel_id)
-        });
-        Self::member_is_in(channel, target)
+        let me = ctx.cache.current_user().id;
+        let Some(guild) = ctx.cache.guild(guild_id) else {
+            return false;
+        };
+        let channel_of = |user: &UserId| guild.voice_states.get(user)?.channel_id;
+        // Where the bot is, as it may have been dragged; else where it would join.
+        let target = channel_of(&me).unwrap_or(ChannelId::new(self.config.voice_channel_id));
+        Self::member_is_in(channel_of(&user_id), target)
     }
 
     /// Whether a member is in `target`; unknown is refused, as a wrong refusal only costs a retry.
@@ -317,16 +287,21 @@ impl VoiceService {
         channel == Some(target)
     }
 
-    /// Stops playback and removes the bot from the guild's voice channel.
-    pub async fn stop(&self, guild_id: GuildId) -> anyhow::Result<()> {
-        if self.manager.get(guild_id).is_none() {
-            return Ok(());
+    /// Leaves the voice channel, then clears the queue, so no request starts a song on a call being left; false if not in one.
+    pub async fn stop(&self, ctx: &SerenityContext, guild_id: GuildId) -> anyhow::Result<bool> {
+        let connected = self.manager.get(guild_id).is_some();
+        let left = if connected {
+            self.manager.remove(guild_id).await
+        } else {
+            Ok(())
+        };
+        // Cleared even when leaving failed, or the old song stays "current" and the next request waits behind it.
+        if let Ok(player) = self.player(ctx).await {
+            player.release_duck(guild_id);
+            player.stop(ctx, &self.config, guild_id).await;
         }
-        self.manager
-            .remove(guild_id)
-            .await
-            .map_err(|e| anyhow::anyhow!("failed to leave voice channel: {e}"))?;
-        Ok(())
+        left.map_err(|e| anyhow::anyhow!("failed to leave voice channel: {e}"))?;
+        Ok(connected)
     }
 }
 

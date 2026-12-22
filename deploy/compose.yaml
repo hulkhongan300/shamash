@@ -7,6 +7,8 @@ services:
   shamash:
     image: ghcr.io/hulkhongan300/shamash:${SHAMASH_TAG:-main}
     restart: unless-stopped
+    # Passes the stop signal on, and reaps what a killed yt-dlp leaves behind.
+    init: true
     env_file: .env
     volumes:
       - shamash-data:/data

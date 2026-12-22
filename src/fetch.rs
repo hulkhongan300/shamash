@@ -2,7 +2,7 @@
 
 use crate::queue::Source;
 use crate::timing::Timing;
-use anyhow::{Context, bail};
+use anyhow::Context;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, RANGE};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -10,13 +10,11 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
 
-/// Audio formats to try, best first: AAC in MP4, any m4a, then any non-Opus audio.
+/// Audio formats to try, best first: AAC in MP4, any m4a, any non-Opus audio, then whatever there is.
 pub const DECODABLE_FORMAT: &str = "bestaudio[acodec^=mp4a][vcodec=none]/\
      bestaudio[ext=m4a]/\
-     bestaudio[acodec!=opus][vcodec=none]";
-
-/// The selector for the fallback download, which is then transcoded.
-const BEST_FORMAT: &str = "bestaudio";
+     bestaudio[acodec!=opus][vcodec=none]/\
+     bestaudio";
 
 /// Downloaded files kept per guild beyond those in use; a retention rule, not a cache bound.
 const KEEP_FILES: usize = 8;
@@ -37,13 +35,6 @@ fn cache_root() -> PathBuf {
     std::env::temp_dir()
 }
 
-/// Tries to delete a file, warning on failure so unbounded cache growth is visible.
-async fn remove_file(path: &Path, what: &str) {
-    if let Err(e) = tokio::fs::remove_file(path).await {
-        tracing::warn!("could not remove {what} {}: {e}", path.display());
-    }
-}
-
 /// Where to play `video_id` from: cache, stream or fresh download; songs in `in_use` are never pruned.
 pub async fn fetch(
     video_id: &str,
@@ -59,6 +50,10 @@ pub async fn fetch(
 
     if let Some(cached) = existing(&stem, dir).await {
         timing.record("fetch.cache_hit", Duration::ZERO);
+        // As new as a download, so no prune takes it before it plays.
+        if let Ok(file) = std::fs::File::open(&cached) {
+            let _ = file.set_modified(std::time::SystemTime::now());
+        }
         return Ok(Source::File(cached));
     }
 
@@ -224,15 +219,15 @@ async fn wait_until_open(stream: &Streamable, opens_in: Option<Duration>, timing
 /// How often a fresh stream is retried while it is still refused.
 const OPENING_POLL: Duration = Duration::from_millis(300);
 
-/// The best decodable format, in [`DECODABLE_FORMAT`]'s order; ties go to bitrate.
+/// The best format to stream: the video's own language, then [`DECODABLE_FORMAT`]'s order, then bitrate.
 fn pick_streamable(json: &serde_json::Value) -> Option<Streamable> {
     use serde_json::Value;
 
-    /// 0 preferred, 1 other decodable, `None` undecodable.
+    /// 0 preferred, 1 other audio, `None` not streamed.
     fn rank(format: &Value) -> Option<u8> {
         let acodec = format.get("acodec")?.as_str().unwrap_or("none");
         let ext = format.get("ext")?.as_str().unwrap_or_default();
-        if acodec == "none" {
+        if acodec == "none" || format.get("vcodec")?.as_str() != Some("none") {
             return None;
         }
         // Symphonia's AAC decoder fails on HE-AAC (40.5) and surround ("aac too complex").
@@ -254,6 +249,8 @@ fn pick_streamable(json: &serde_json::Value) -> Option<Streamable> {
         .iter()
         .filter_map(|format| {
             Some((
+                // A dub is preferred less than the original.
+                std::cmp::Reverse(format.get("language_preference").and_then(Value::as_i64)),
                 rank(format)?,
                 -format
                     .get("abr")
@@ -264,21 +261,15 @@ fn pick_streamable(json: &serde_json::Value) -> Option<Streamable> {
                     url: format.get("url")?.as_str()?.to_string(),
                     headers: header_map(format.get("http_headers")?),
                     ext: format.get("ext")?.as_str()?.to_string(),
-                    length: length_of(format)?,
+                    length: format
+                        .get("filesize")
+                        .and_then(Value::as_u64)
+                        .filter(|length| *length > 0)?,
                 },
             ))
         })
-        .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)))
-        .map(|(_, _, picked)| picked)
-}
-
-/// A format's byte length; `filesize_approx` is fine since YouTube honours an overshooting range.
-fn length_of(format: &serde_json::Value) -> Option<u64> {
-    format
-        .get("filesize")
-        .or_else(|| format.get("filesize_approx"))
-        .and_then(serde_json::Value::as_u64)
-        .filter(|length| *length > 0)
+        .min_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)).then(a.2.total_cmp(&b.2)))
+        .map(|(_, _, _, picked)| picked)
 }
 
 /// The headers a format URL was signed with; invalid ones are dropped.
@@ -304,31 +295,33 @@ fn whole_stream(length: u64) -> String {
     format!("bytes=0-{}", length.saturating_sub(1))
 }
 
-/// Plays the stream if its URL still serves, else a file on disk, else a fresh yt-dlp stream, else a download.
+/// Plays the file on disk, else the stream if its URL still serves, else a fresh stream, else a download.
 pub async fn resolve(
     source: &Source,
     watch_url: &str,
     in_use: &[PathBuf],
     timing: &Timing,
 ) -> anyhow::Result<Source> {
-    let Some(stream) = Streamable::of(source) else {
-        return Ok(source.clone());
-    };
-    let Source::Stream { cache, .. } = source else {
-        unreachable!("a stream always carries a cache path")
-    };
-
-    if stream_usable(&stream, timing).await {
-        return Ok(source.clone());
-    }
+    let cache = source.cache();
     if let Some(there) = existing_at(cache).await {
         return Ok(Source::File(there));
     }
-    // Innertube's URL or an expired one: a fresh extraction streams in seconds, a download takes ten.
-    if let Some(fresh) = extracted(watch_url, timing).await
-        && stream_usable(&fresh, timing).await
-    {
-        tracing::info!("the stream for {watch_url} is unusable, so yt-dlp's is played instead");
+    if let Some(stream) = Streamable::of(source) {
+        if stream_usable(&stream, timing).await {
+            return Ok(source.clone());
+        }
+        crate::youtube::renew_session().await;
+    }
+    // A deleted file, or a refused URL: innertube finds another in under a second, yt-dlp in five, a download takes ten.
+    let mut fresh = None;
+    if let Some(video_id) = crate::playlist::video_id(watch_url) {
+        fresh = usable(innertube(&video_id, timing).await, timing).await;
+    }
+    if fresh.is_none() {
+        fresh = usable(extracted(watch_url, timing).await, timing).await;
+    }
+    if let Some(fresh) = fresh {
+        tracing::info!("the audio queued for {watch_url} is unusable, so a fresh stream plays");
         return Ok(Source::Stream {
             cache: cache.with_extension(&fresh.ext),
             url: fresh.url,
@@ -336,9 +329,15 @@ pub async fn resolve(
             length: fresh.length,
         });
     }
-    tracing::info!("the stream for {watch_url} is unusable, so the file is used instead");
-    let path = save(&stream, cache, watch_url, in_use, timing).await?;
+    tracing::info!("the audio queued for {watch_url} is unusable, so it is downloaded instead");
+    let path = download_again(cache, watch_url, in_use, timing).await?;
     Ok(Source::File(path))
+}
+
+/// `stream`, if there is one and it serves.
+async fn usable(stream: Option<Streamable>, timing: &Timing) -> Option<Streamable> {
+    let stream = stream?;
+    stream_usable(&stream, timing).await.then_some(stream)
 }
 
 /// Whether a stream's URL still serves audio, inside [`STREAM_BUDGET`].
@@ -346,7 +345,7 @@ pub async fn stream_usable(stream: &Streamable, timing: &Timing) -> bool {
     usable_within(stream, STREAM_BUDGET, timing).await
 }
 
-/// [`stream_usable`] with an explicit deadline, for tests.
+/// [`stream_usable`] with an explicit deadline.
 async fn usable_within(stream: &Streamable, budget: Duration, timing: &Timing) -> bool {
     let started = std::time::Instant::now();
     let result = tokio::time::timeout(budget, async {
@@ -415,15 +414,24 @@ pub async fn save(
         Err(e) => {
             tracing::debug!("could not save the stream for {watch_url}: {e:#}");
             let _ = tokio::fs::remove_file(&part).await;
-            // The cache path is `{dir}/{stem}.{ext}`.
-            let dir = cache.parent().context("the cache path has no directory")?;
-            let stem = cache
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .context("the cache path has no file stem")?;
-            download_to_cache(watch_url, dir, stem, in_use, timing).await
+            download_again(cache, watch_url, in_use, timing).await
         }
     }
+}
+
+/// Downloads the song whose audio belongs at `cache`, which is `{dir}/{stem}.{ext}`.
+async fn download_again(
+    cache: &Path,
+    watch_url: &str,
+    in_use: &[PathBuf],
+    timing: &Timing,
+) -> anyhow::Result<PathBuf> {
+    let dir = cache.parent().context("the cache path has no directory")?;
+    let stem = cache
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .context("the cache path has no file stem")?;
+    download_to_cache(watch_url, dir, stem, in_use, timing).await
 }
 
 /// Writes the stream's audio to `dest`; whole-body read, since files are a few MB.
@@ -467,7 +475,7 @@ async fn existing_at(path: &Path) -> Option<PathBuf> {
     (metadata.len() > 0).then(|| path.to_path_buf())
 }
 
-/// Downloads via yt-dlp (transcoding if needed) and prunes; the fallback when streaming can't work.
+/// Downloads via yt-dlp and prunes; the fallback when streaming can't work.
 pub async fn download_to_cache(
     url: &str,
     dir: &Path,
@@ -475,23 +483,7 @@ pub async fn download_to_cache(
     in_use: &[PathBuf],
     timing: &Timing,
 ) -> anyhow::Result<PathBuf> {
-    let path = match download(url, dir, stem, DECODABLE_FORMAT, timing, "ytdlp").await {
-        Ok(path) => path,
-        Err(no_decodable) => {
-            // Its own stage: the expensive path, and its rate tells whether DECODABLE_FORMAT still fits.
-            tracing::debug!("no decodable stream for {url}: {no_decodable:#}");
-            let source = download(url, dir, stem, BEST_FORMAT, timing, "ytdlp_fallback")
-                .await
-                .context("yt-dlp could not download the audio")?;
-            let transcoded = dir.join(format!("{stem}.wav"));
-            timing
-                .stage("fetch.transcode", transcode(&source, &transcoded))
-                .await?;
-            remove_file(&source, "the intermediate download").await;
-            transcoded
-        }
-    };
-
+    let path = download(url, dir, stem, timing).await?;
     prune(dir, in_use).await;
     Ok(path)
 }
@@ -538,7 +530,7 @@ async fn existing(stem: &str, dir: &Path) -> Option<PathBuf> {
 }
 
 /// yt-dlp download arguments: `--force-overwrites` so a stale file isn't skipped; no `--no-part`, so a playing file keeps its inode.
-fn download_args(url: &str, dir: &Path, stem: &str, format: &str) -> Vec<OsString> {
+fn download_args(url: &str, dir: &Path, stem: &str) -> Vec<OsString> {
     let output = dir.join(format!("{stem}.%(ext)s"));
     [
         "--no-playlist",
@@ -550,7 +542,7 @@ fn download_args(url: &str, dir: &Path, stem: &str, format: &str) -> Vec<OsStrin
     .map(OsString::from)
     .chain([
         OsString::from("--format"),
-        OsString::from(format),
+        OsString::from(DECODABLE_FORMAT),
         OsString::from("--output"),
         output.into_os_string(),
         // Printed between format resolution and transfer, to time them separately.
@@ -572,9 +564,6 @@ pub const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(90);
 /// How long one yt-dlp extraction may take; short because it moves no bytes.
 pub const EXTRACT_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// How long one ffmpeg transcode may take (local and CPU-bound).
-pub const TRANSCODE_TIMEOUT: Duration = Duration::from_secs(60);
-
 /// Runs `command` under a deadline, killing it on overrun or cancellation.
 async fn run(
     mut command: Command,
@@ -587,15 +576,8 @@ async fn run(
     Ok(output)
 }
 
-/// Downloads one format into `dir` and returns the path yt-dlp wrote.
-async fn download(
-    url: &str,
-    dir: &Path,
-    stem: &str,
-    format: &str,
-    timing: &Timing,
-    stage: &str,
-) -> anyhow::Result<PathBuf> {
+/// Downloads the audio into `dir` and returns the path yt-dlp wrote.
+async fn download(url: &str, dir: &Path, stem: &str, timing: &Timing) -> anyhow::Result<PathBuf> {
     let started = std::time::Instant::now();
     let mut command = Command::new("yt-dlp");
     command
@@ -603,7 +585,7 @@ async fn download(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .args(download_args(url, dir, stem, format));
+        .args(download_args(url, dir, stem));
     let mut child = command
         .spawn()
         .with_context(|| format!("could not run yt-dlp to fetch {url}"))?;
@@ -652,8 +634,8 @@ async fn download(
         .map_err(|_| {
             anyhow::anyhow!("yt-dlp download of {url} took longer than {DOWNLOAD_TIMEOUT:?}")
         })??;
-    timing.record(&format!("{stage}.extract"), resolved);
-    timing.record(&format!("{stage}.download"), transferred);
+    timing.record("ytdlp.extract", resolved);
+    timing.record("ytdlp.download", transferred);
 
     anyhow::ensure!(
         status.success(),
@@ -678,41 +660,10 @@ async fn download(
     Ok(path)
 }
 
-/// Rewrites `source` as 16-bit PCM WAV at `dest`; songbird resamples it later.
-async fn transcode(source: &Path, dest: &Path) -> anyhow::Result<()> {
-    let mut command = Command::new("ffmpeg");
-    command
-        .kill_on_drop(true)
-        .stdin(std::process::Stdio::null())
-        .args(["-nostdin", "-loglevel", "error", "-y"])
-        .arg("-i")
-        .arg(source)
-        .args(["-c:a", "pcm_s16le"])
-        .arg(dest);
-    let output = run(
-        command,
-        &format!("ffmpeg transcode of {}", source.display()),
-        TRANSCODE_TIMEOUT,
-    )
-    .await
-    .context("could not run ffmpeg; is it installed and on PATH?")?;
+/// How old an unfinished download must be before nothing can still be writing it.
+const ABANDONED: Duration = Duration::from_secs(60 * 60);
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if !output.status.success() {
-        bail!(
-            "ffmpeg failed to transcode {}: {}",
-            source.display(),
-            stderr.trim()
-        );
-    }
-    if stderr.contains("Output file is empty") {
-        bail!("ffmpeg produced no audio from {}", source.display());
-    }
-
-    Ok(())
-}
-
-/// Deletes downloads that are neither in `in_use` nor among the newest [`KEEP_FILES`].
+/// Deletes [`ABANDONED`] part files, and downloads neither in `in_use` nor among the newest [`KEEP_FILES`].
 async fn prune(dir: &Path, in_use: &[PathBuf]) {
     let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
         return;
@@ -720,9 +671,6 @@ async fn prune(dir: &Path, in_use: &[PathBuf]) {
     let mut files: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
     while let Ok(Some(entry)) = entries.next_entry().await {
         let path = entry.path();
-        if path.extension().is_some_and(|ext| ext == "part") {
-            continue;
-        }
         if in_use
             .iter()
             .any(|kept| kept.file_name() == path.file_name())
@@ -732,6 +680,12 @@ async fn prune(dir: &Path, in_use: &[PathBuf]) {
         let Ok(modified) = entry.metadata().await.and_then(|meta| meta.modified()) else {
             continue;
         };
+        if path.extension().is_some_and(|ext| ext == "part") {
+            if modified.elapsed().is_ok_and(|age| age > ABANDONED) {
+                let _ = tokio::fs::remove_file(&path).await;
+            }
+            continue;
+        }
         files.push((modified, path));
     }
     files.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));

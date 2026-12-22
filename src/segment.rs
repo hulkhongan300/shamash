@@ -31,7 +31,6 @@ const MIN_VOICED_FRAMES: usize = 6;
 /// Scores how likely a frame is voice, 0.0..=1.0; a trait so tests can fake it.
 pub trait VoiceDetector: Send {
     fn score(&mut self, frame: &[f32]) -> f32;
-    fn reset(&mut self);
 }
 
 pub struct Earshot(Box<earshot::Detector>);
@@ -45,10 +44,6 @@ impl Default for Earshot {
 impl VoiceDetector for Earshot {
     fn score(&mut self, frame: &[f32]) -> f32 {
         self.0.predict(frame).as_f32()
-    }
-
-    fn reset(&mut self) {
-        self.0.reset();
     }
 }
 
@@ -75,12 +70,6 @@ pub struct Segmenter {
     last_voiced_end: usize,
 }
 
-impl Default for Segmenter {
-    fn default() -> Self {
-        Self::new(Box::new(Earshot::default()))
-    }
-}
-
 impl Segmenter {
     pub fn new(detector: Box<dyn VoiceDetector>) -> Self {
         Self {
@@ -105,16 +94,22 @@ impl Segmenter {
         &self.utterance
     }
 
-    pub fn reset(&mut self) {
-        self.detector.reset();
-        self.pending.clear();
-        self.preroll.clear();
-        self.utterance.clear();
-        self.in_speech = false;
-        self.voiced_run = 0;
-        self.silent_run = 0;
-        self.voiced_total = 0;
-        self.last_voiced_end = 0;
+    /// Where the last voice in [`Self::current`] ends, in samples.
+    pub fn voiced_end(&self) -> usize {
+        self.last_voiced_end
+    }
+
+    /// Keeps only the last `len` samples, which hold a wake word: the length cap must not cut the request after it, nor too little voice drop it.
+    pub fn keep_last(&mut self, len: usize) {
+        let cut = self.utterance.len().saturating_sub(len);
+        self.utterance.drain(..cut);
+        self.last_voiced_end = self.last_voiced_end.saturating_sub(cut);
+        self.voiced_total = self.voiced_total.max(MIN_VOICED_FRAMES);
+    }
+
+    /// Ends the utterance now, for a speaker whose audio stopped coming.
+    pub fn finish(self) -> Option<Vec<f32>> {
+        (self.voiced_total >= MIN_VOICED_FRAMES).then_some(self.utterance)
     }
 
     /// Feeds samples of any length; returns the resulting events in order.
@@ -171,11 +166,13 @@ impl Segmenter {
     fn close(&mut self, out: &mut Vec<Segment>, still_speaking: bool) {
         let mut audio = std::mem::take(&mut self.utterance);
         if !still_speaking {
-            audio.truncate((self.last_voiced_end + TAIL_SAMPLES).min(audio.len()));
+            // The trimmed end leads into the next utterance, whose first sound may be in it.
+            let trimmed = audio.split_off((self.last_voiced_end + TAIL_SAMPLES).min(audio.len()));
+            self.preroll
+                .extend(&trimmed[trimmed.len().saturating_sub(PREROLL_SAMPLES)..]);
         }
         let enough = self.voiced_total >= MIN_VOICED_FRAMES;
 
-        self.preroll.clear();
         self.silent_run = 0;
         self.voiced_total = 0;
         self.last_voiced_end = 0;

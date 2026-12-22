@@ -5,6 +5,7 @@ use serenity::model::id::GuildId;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 /// How many songs one guild may have waiting; unbounded, downloads would fill the disk.
 pub const MAX_QUEUE: usize = 20;
@@ -100,20 +101,12 @@ struct State {
     pending: VecDeque<Waiting>,
     next_id: u64,
     current: Option<Queued>,
+    /// When `current` was started.
+    started: Option<Instant>,
     paused: bool,
     /// Bumped per start; songbird reports "ended" for skips too, so callbacks check this.
     generation: u64,
     repeat: bool,
-}
-
-/// Repeat-one: requeues the finished song only when nothing else is waiting.
-fn requeue_if_repeating(state: &mut State, stopped: &Option<Queued>) {
-    if state.repeat
-        && state.pending.is_empty()
-        && let Some(song) = stopped
-    {
-        state.enqueue(song.clone());
-    }
 }
 
 impl State {
@@ -123,8 +116,27 @@ impl State {
         self.pending.push_back(Waiting { id, song });
     }
 
-    fn take_next(&mut self) {
+    /// Makes the next song current; `repeat` brings the old one back when nothing else is waiting.
+    fn advance(&mut self, repeat: bool) -> Advanced {
+        let stopped = self.current.take();
+        if repeat
+            && self.pending.is_empty()
+            && let Some(song) = &stopped
+        {
+            self.enqueue(song.clone());
+        }
         self.current = self.pending.pop_front().map(|waiting| waiting.song);
+        self.paused = false;
+        self.generation = self.generation.wrapping_add(1);
+        Advanced {
+            stopped,
+            played_for: self
+                .started
+                .replace(Instant::now())
+                .map_or(Duration::ZERO, |started| started.elapsed()),
+            current: self.current.clone(),
+            generation: self.generation,
+        }
     }
 
     fn position(&self, id: u64) -> Option<usize> {
@@ -137,6 +149,8 @@ impl State {
 pub struct Advanced {
     /// The song that was playing, now finished.
     pub stopped: Option<Queued>,
+    /// How long ago that song was started.
+    pub played_for: Duration,
     /// The song to play now, if the queue had another.
     pub current: Option<Queued>,
     /// Pass to the next end-of-track callback.
@@ -163,54 +177,22 @@ impl Queue {
         true
     }
 
-    /// Makes the next song current and bumps the generation.
+    /// Moves on from the current song, as Skip does, whatever repeat says.
     pub fn advance(&self) -> Advanced {
-        let mut state = self.lock();
-        let stopped = state.current.take();
-        requeue_if_repeating(&mut state, &stopped);
-        state.take_next();
-        state.paused = false;
-        state.generation = state.generation.wrapping_add(1);
-        Advanced {
-            stopped,
-            current: state.current.clone(),
-            generation: state.generation,
-        }
+        self.lock().advance(false)
     }
 
-    /// Advances only if `generation` is current, so a skip's "ended" event doesn't drop two songs.
+    /// Moves on from a song that ended; `None` if a skip already did, so its "ended" event drops nothing.
     pub fn advance_if_current(&self, generation: u64) -> Option<Advanced> {
         let mut state = self.lock();
-        if state.generation != generation {
-            return None;
-        }
-        let stopped = state.current.take();
-        requeue_if_repeating(&mut state, &stopped);
-        state.take_next();
-        state.paused = false;
-        state.generation = state.generation.wrapping_add(1);
-        Some(Advanced {
-            stopped,
-            current: state.current.clone(),
-            generation: state.generation,
-        })
+        let repeat = state.repeat;
+        (state.generation == generation).then(|| state.advance(repeat))
     }
 
     /// Moves past a song that could not start; `None` if something else advanced first.
     pub fn skip_failed(&self, generation: u64) -> Option<Advanced> {
         let mut state = self.lock();
-        if state.generation != generation {
-            return None;
-        }
-        let stopped = state.current.take();
-        state.take_next();
-        state.paused = false;
-        state.generation = state.generation.wrapping_add(1);
-        Some(Advanced {
-            stopped,
-            current: state.current.clone(),
-            generation: state.generation,
-        })
+        (state.generation == generation).then(|| state.advance(false))
     }
 
     /// Whether a song that ends with nothing behind it plays again.
@@ -296,7 +278,7 @@ impl Queue {
         self.lock().paused = paused;
     }
 
-    /// Whether anything is playing or waiting.
+    /// Whether nothing is playing or waiting.
     pub fn is_idle(&self) -> bool {
         let state = self.lock();
         state.current.is_none() && state.pending.is_empty()

@@ -1,15 +1,16 @@
 //! Runs a WAV through the real wake gate, models and grammar, offline: `cargo run --release --example transcribe -- recording.wav`.
 
 use anyhow::Context;
-use shamash::audio::{Resampler, rms};
+use shamash::audio::rms;
 use shamash::config::Config;
 use shamash::listener::{FRAME_SAMPLES, QUIET_SPEECH_RMS, to_dbfs};
-use shamash::parser::CommandParser;
+use shamash::parser::{CommandParser, songs};
 use shamash::pipeline::{Understood, understand};
 use shamash::transcriber::Transcriber;
 use shamash::wake::{Armed, Heard, Step, WakeGate};
-use std::path::Path;
 use std::time::Instant;
+
+mod wav;
 
 /// The one speaker a recording has.
 const SSRC: u32 = 1;
@@ -38,11 +39,10 @@ fn main() -> anyhow::Result<()> {
     println!("request model: {}", config.request_model);
     println!("wake words:    {}", sorted.join(", "));
 
-    let (raw, rate) = load_wav(Path::new(&wav_path))?;
-    let samples = Resampler::new(rate, 16_000).resample(&raw);
+    let (samples, rate) = wav::load(&wav_path)?;
     println!(
         "audio: {:.2} s at {rate} Hz",
-        raw.len() as f32 / rate as f32
+        samples.len() as f32 / 16_000.0
     );
 
     let peak = samples
@@ -76,16 +76,19 @@ fn main() -> anyhow::Result<()> {
     for (at, tick) in ticks.enumerate() {
         let seconds = at as f32 * FRAME_SAMPLES as f32 / 16_000.0;
         let mut heard = Vec::new();
-        for step in gate.push(SSRC, &tick) {
+        for step in gate.tick(&[(SSRC, tick)]) {
             match step {
                 Step::Heard(h) => heard.push(h),
                 Step::Check {
-                    window, closing, ..
+                    window,
+                    closing,
+                    armed,
+                    ..
                 } => {
                     checks += 1;
                     let text = wake_model.transcribe(&window)?;
                     println!("  [{seconds:6.2}s] wake model heard: {text:?}");
-                    heard.extend(gate.transcribed(SSRC, &text, closing));
+                    heard.extend(gate.transcribed(SSRC, &text, closing, armed));
                 }
             }
         }
@@ -120,7 +123,17 @@ fn main() -> anyhow::Result<()> {
                         started.elapsed()
                     );
                     match understand(&parser, &transcript, was_armed) {
-                        Understood::Request(request) => println!("play: {}", request.query),
+                        Understood::Request(request) => {
+                            println!("play: {}", request.query);
+                            // The second reading applies when the catalog has no song of the whole name.
+                            for (every, when) in [(false, "always"), (true, "or")] {
+                                let split = songs(&request.query, every);
+                                if split.len() > 1 {
+                                    let names: Vec<_> = split.iter().map(|s| &s.query).collect();
+                                    println!("songs ({when}): {names:?}");
+                                }
+                            }
+                        }
                         Understood::WakeOnly => {
                             armed.arm(SSRC);
                             println!("wake word on its own: waiting for the request (tone 2)");
@@ -153,53 +166,4 @@ fn build(
     Ok(std::sync::Arc::new(
         shamash::direct::DirectTranscriber::new(model, language, prompt)?,
     ))
-}
-
-/// Reads a 16-bit PCM WAV, mono or stereo, as f32 samples plus its sample rate.
-fn load_wav(path: &Path) -> anyhow::Result<(Vec<f32>, u32)> {
-    let bytes = std::fs::read(path).context("failed to read wav file")?;
-    let bytes = &bytes[..];
-    anyhow::ensure!(
-        bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WAVE",
-        "not a RIFF/WAVE file"
-    );
-
-    let mut offset = 12usize;
-    let (mut sample_rate, mut channels, mut data) = (0u32, 0u16, &bytes[..0]);
-    while offset + 8 <= bytes.len() {
-        let chunk_id = &bytes[offset..offset + 4];
-        let chunk_size = u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into()?) as usize;
-        let chunk =
-            &bytes[offset + 8..offset + 8 + chunk_size.min(bytes.len().saturating_sub(offset + 8))];
-        match chunk_id {
-            b"fmt " if chunk.len() >= 16 => {
-                let format = u16::from_le_bytes(chunk[0..2].try_into()?);
-                anyhow::ensure!(format == 1, "only raw PCM (format 1) is supported");
-                channels = u16::from_le_bytes(chunk[2..4].try_into()?);
-                sample_rate = u32::from_le_bytes(chunk[4..8].try_into()?);
-                let bits = u16::from_le_bytes(chunk[14..16].try_into()?);
-                anyhow::ensure!(bits == 16, "only 16-bit PCM is supported");
-            }
-            b"data" => {
-                data = chunk;
-            }
-            _ => {}
-        }
-        offset += 8 + chunk_size + (chunk_size % 2);
-    }
-
-    anyhow::ensure!(sample_rate != 0 && channels != 0, "missing fmt chunk");
-    anyhow::ensure!(!data.is_empty(), "missing data chunk");
-
-    let mut samples = Vec::with_capacity(data.len() / 2);
-    let frame_bytes = 2 * channels as usize;
-    for frame in data.chunks_exact(frame_bytes) {
-        let mut frame_sum = 0i64;
-        for channel in frame.as_chunks::<2>().0 {
-            let value = i16::from_le_bytes([channel[0], channel[1]]) as i64;
-            frame_sum += value;
-        }
-        samples.push((frame_sum as f32 / channels as f32) / 32768.0);
-    }
-    Ok((samples, sample_rate))
 }

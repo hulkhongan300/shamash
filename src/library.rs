@@ -5,7 +5,7 @@ use crate::resolve::{CatalogTrack, Hit};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// shortcut: sized for a few months of daily use; it only bounds file growth.
 pub const MAX_ALIASES: usize = 2_000;
@@ -18,9 +18,6 @@ pub const KEPT_SECS: u64 = 10;
 
 /// Quick skips before the alias is dropped; one is often just a change of mind.
 pub const QUICK_SKIPS_BEFORE_DROP: u32 = 2;
-
-/// How long writes are coalesced for.
-const SAVE_DEBOUNCE: Duration = Duration::from_secs(5);
 
 /// A song, as stored; no provider fields, so the file isn't tied to one provider.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -98,7 +95,6 @@ struct File {
 struct State {
     file: File,
     path: Option<PathBuf>,
-    save_at: Option<Instant>,
 }
 
 /// The bot's memory. Cloning shares it, like the queue.
@@ -142,7 +138,6 @@ impl Library {
         Self(Arc::new(Mutex::new(State {
             file,
             path: Some(path.to_path_buf()),
-            save_at: None,
         })))
     }
 
@@ -162,9 +157,7 @@ impl Library {
         let at = find_alias(&state.file.aliases, &said)?;
         let alias = &mut state.file.aliases[at];
         alias.last_used = now_seconds();
-        let track = alias.track.clone();
-        self.schedule(&mut state);
-        Some(track)
+        Some(alias.track.clone())
     }
 
     /// Songs this guild has played, as hits for [`crate::matcher`].
@@ -228,18 +221,22 @@ impl Library {
             }),
         }
         trim(&mut state.file);
-        self.schedule(&mut state);
     }
 
     /// Records a quick skip; returns true when the alias was dropped for it.
-    pub fn quick_skip(&self, said: &str, track: &Track) -> bool {
+    pub fn quick_skip(&self, said: &str, video_id: &str) -> bool {
         let said = phrase_key(said);
         let mut state = self.lock();
         let Some(at) = find_alias(&state.file.aliases, &said) else {
             return false;
         };
         let alias = &mut state.file.aliases[at];
-        if &alias.track != track {
+        if alias
+            .track
+            .video_id
+            .as_deref()
+            .is_some_and(|taught| taught != video_id)
+        {
             // A different song this time, so the skip isn't about this alias.
             return false;
         }
@@ -253,7 +250,6 @@ impl Library {
             );
             state.file.aliases.remove(at);
         }
-        self.schedule(&mut state);
         dropped
     }
 
@@ -261,18 +257,14 @@ impl Library {
     pub fn forget(&self, said: &str) -> Option<Track> {
         let said = phrase_key(said);
         let mut state = self.lock();
-        let index = state
-            .file
-            .aliases
-            .iter()
-            .position(|alias| phrase_key(&alias.said) == said)?;
+        // As `recall` finds it, or a phrase recalled by a close one could never be forgotten.
+        let index = find_alias(&state.file.aliases, &said)?;
         let forgotten = state.file.aliases.remove(index);
         tracing::info!(
             said = %forgotten.said,
             track = %forgotten.track.label(),
             "told it was the wrong song; forgetting that phrase"
         );
-        self.schedule(&mut state);
         Some(forgotten.track)
     }
 
@@ -285,23 +277,9 @@ impl Library {
         self.len() == 0
     }
 
-    fn schedule(&self, state: &mut State) {
-        state.save_at = Some(Instant::now() + SAVE_DEBOUNCE);
-    }
-
-    /// Writes if the debounce has passed; called from playback, not a timer.
-    pub fn maybe_save(&self) {
-        let mut state = self.lock();
-        if state.save_at.is_some_and(|at| Instant::now() < at) {
-            return;
-        }
-        write(&mut state);
-    }
-
-    /// Writes now, ignoring the debounce.
+    /// Writes the library to disk; nothing else does, so call it after a change worth keeping.
     pub fn save(&self) {
-        let mut state = self.lock();
-        write(&mut state);
+        write(&self.lock());
     }
 }
 
@@ -330,14 +308,27 @@ pub fn phrase_key(text: &str) -> String {
     words.join(" ")
 }
 
-/// The numbers in a phrase; "Part 1" and "Part 2" are different songs.
+/// The numbers in a phrase, in digits or words; "Part 1" and "Part 2" are different songs.
 fn numbers(key: &str) -> Vec<&str> {
+    const WORDS: [&str; 10] = [
+        "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+    ];
     key.split_whitespace()
-        .filter(|word| word.chars().all(|c| c.is_ascii_digit()))
+        .filter(|word| word.chars().all(|c| c.is_ascii_digit()) || WORDS.contains(word))
         .collect()
 }
 
-/// Which alias `said` means: exact phrase, else an unambiguous title, else a close phrase with the same numbers.
+/// [`matcher::sim`] of the title and the artist apart, so a shared artist cannot hide another title.
+fn closeness(a: &str, b: &str) -> f32 {
+    match (a.rsplit_once(" by "), b.rsplit_once(" by ")) {
+        (Some((title, artist)), Some((other_title, other_artist))) => {
+            matcher::sim(title, other_title).min(matcher::sim(artist, other_artist))
+        }
+        _ => matcher::sim(a, b),
+    }
+}
+
+/// Which alias `said` means: exact phrase, else an unambiguous title, else a close phrase with the same numbers and version.
 fn find_alias(aliases: &[Alias], said: &str) -> Option<usize> {
     if said.is_empty() {
         return None;
@@ -350,13 +341,23 @@ fn find_alias(aliases: &[Alias], said: &str) -> Option<usize> {
         return Some(at);
     }
 
+    let same = |a: usize, b: usize| {
+        let names = |at: usize| {
+            (
+                aliases[at].track.artist.as_str(),
+                aliases[at].track.title.as_str(),
+            )
+        };
+        matcher::same_song(names(a), names(b))
+    };
     let titled: Vec<usize> = (0..aliases.len())
-        .filter(|&at| phrase_key(&aliases[at].track.title) == said)
+        .filter(|&at| {
+            let title = &aliases[at].track.title;
+            phrase_key(title) == said && matcher::right_version(said, title)
+        })
         .collect();
     if let Some(&first) = titled.first()
-        && titled
-            .iter()
-            .all(|&at| aliases[at].track == aliases[first].track)
+        && titled.iter().all(|&at| same(at, first))
     {
         return Some(first);
     }
@@ -368,8 +369,10 @@ fn find_alias(aliases: &[Alias], said: &str) -> Option<usize> {
     let scored: Vec<(usize, f32)> = keys
         .iter()
         .enumerate()
-        .filter(|(_, key)| numbers(key) == said_numbers)
-        .map(|(at, key)| (at, matcher::sim(said, key)))
+        .filter(|(at, key)| {
+            numbers(key) == said_numbers && matcher::right_version(said, &aliases[*at].track.title)
+        })
+        .map(|(at, key)| (at, closeness(said, key)))
         .collect();
     let &(best, score) = scored.iter().max_by(|a, b| a.1.total_cmp(&b.1))?;
     if score < CLOSE_PHRASE {
@@ -377,7 +380,7 @@ fn find_alias(aliases: &[Alias], said: &str) -> Option<usize> {
     }
     let rival = scored
         .iter()
-        .filter(|(at, _)| aliases[*at].track != aliases[best].track)
+        .filter(|(at, _)| !same(*at, best))
         .map(|&(_, score)| score)
         .fold(0.0_f32, f32::max);
     (score - rival >= CLOSE_MARGIN).then_some(best)
@@ -396,9 +399,8 @@ fn trim(file: &mut File) {
 }
 
 /// Writes atomically (temp file + rename) so a crash never leaves half a file.
-fn write(state: &mut State) {
-    state.save_at = None;
-    let Some(path) = state.path.clone() else {
+fn write(state: &State) {
+    let Some(path) = &state.path else {
         return;
     };
     if let Some(parent) = path.parent()
@@ -419,7 +421,7 @@ fn write(state: &mut State) {
         tracing::warn!(path = %temp.display(), error = %format!("{e:#}"), "could not write the song library");
         return;
     }
-    if let Err(e) = std::fs::rename(&temp, &path) {
+    if let Err(e) = std::fs::rename(&temp, path) {
         tracing::warn!(path = %path.display(), error = %format!("{e:#}"), "could not save the song library");
         let _ = std::fs::remove_file(&temp);
     }

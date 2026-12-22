@@ -297,6 +297,148 @@ fn a_misheard_name_still_matches() {
     }
 }
 
+/// Any credited artist names the song, featured ones included, and the whole credit still counts as one name.
+#[test]
+fn any_credited_artist_may_be_named() {
+    let hits = [
+        ("Queen & David Bowie", "Under Pressure"),
+        ("Mark Ronson", "Uptown Funk (feat. Bruno Mars)"),
+        ("Lady Gaga & Bradley Cooper", "Shallow"),
+        ("Simon & Garfunkel", "The Boxer"),
+    ];
+    for (said, title) in [
+        ("under pressure by david bowie", "Under Pressure"),
+        ("under pressure by queen", "Under Pressure"),
+        ("under pressure by queen and david bowie", "Under Pressure"),
+        (
+            "uptown funk by bruno mars",
+            "Uptown Funk (feat. Bruno Mars)",
+        ),
+        ("shallow by bradley cooper", "Shallow"),
+        ("the boxer by simon and garfunkel", "The Boxer"),
+    ] {
+        assert!(
+            matches!(decide(said, &hits, key), Verdict::Confident(h) if h.1 == title),
+            "{said:?}: {:?}",
+            decide(said, &hits, key)
+        );
+    }
+}
+
+/// A copy's title names the artists it copies, which must not make it a rival of their song.
+#[test]
+fn a_copy_is_not_by_the_artist_it_names() {
+    let hits = [
+        (
+            "Kar Play",
+            "Uptown Funk (Special Instrumental Versions: Tribute to Mark Ronson Ft. Bruno Mars)",
+        ),
+        (
+            "Tommy Mousso",
+            "Uptown Funk (Instrumental Karaoke Remix Originally Performed by Mark Ronson feat. Bruno Mars)",
+        ),
+        ("Mark Ronson", "Uptown Funk (feat. Bruno Mars)"),
+    ];
+    let said = "uptown funk by bruno mars";
+    assert!(matches!(decide(said, &hits, key), Verdict::Confident(h) if h.0 == "Mark Ronson"));
+    assert_eq!(decide(said, &hits[..2], key), Verdict::NoMatch);
+}
+
+/// A row crediting one artist and a row crediting both are one song, so there is nothing to ask.
+#[test]
+fn a_song_credited_two_ways_is_one_song() {
+    let hits = [
+        ("Lady Gaga", "Shallow"),
+        ("Lady Gaga & Bradley Cooper", "Shallow"),
+    ];
+    for said in [
+        "shallow",
+        "shallow by lady gaga",
+        "shallow by bradley cooper",
+    ] {
+        let verdict = decide(said, &hits, key);
+        assert!(
+            matches!(verdict, Verdict::Confident(_)),
+            "{said:?}: {verdict:?}"
+        );
+    }
+    assert!(!same_artist("Lady Gaga & Bradley Cooper", "Adele"));
+}
+
+/// A live or remixed recording plays when it was asked for, and only then.
+#[test]
+fn a_version_plays_only_when_it_is_asked_for() {
+    let hits = [
+        ("Linkin Park", "Numb (Live in Texas)"),
+        ("Linkin Park", "Numb"),
+        ("Ed Sheeran", "Shape of You (Galantis Remix)"),
+        ("Ed Sheeran", "Shape of You"),
+        ("Oasis", "Live Forever"),
+    ];
+    for (said, title) in [
+        ("numb by linkin park", "Numb"),
+        ("numb live by linkin park", "Numb (Live in Texas)"),
+        ("numb live in texas", "Numb (Live in Texas)"),
+        ("shape of you", "Shape of You"),
+        (
+            "shape of you galantis remix",
+            "Shape of You (Galantis Remix)",
+        ),
+        ("live forever by oasis", "Live Forever"),
+    ] {
+        let verdict = decide(said, &hits, key);
+        assert!(
+            matches!(verdict, Verdict::Confident(h) if h.1 == title),
+            "{said:?}: {verdict:?}"
+        );
+        for (_, other) in hits
+            .iter()
+            .filter(|hit| normalize(hit.1) == normalize(title))
+        {
+            assert_eq!(
+                right_version(said, other),
+                *other == title,
+                "{said:?}, {other:?}"
+            );
+        }
+    }
+}
+
+/// Double Metaphone's usual four letters make "superstition" sound like "superstar".
+#[test]
+fn long_words_with_the_same_start_do_not_sound_alike() {
+    for (a, b) in [
+        ("superstition", "superstar"),
+        ("californication", "california"),
+        ("destiny", "destination"),
+    ] {
+        assert!(sim(a, b) < 0.8, "{a} vs {b}: {}", sim(a, b));
+    }
+}
+
+/// Release noise is noise only after a title.
+#[test]
+fn a_noise_word_that_starts_a_title_is_kept() {
+    assert_eq!(normalize("Stereo Hearts"), "stereo hearts");
+    assert_eq!(normalize("Single"), "single");
+    assert_eq!(normalize("Hello - Single Version"), "hello");
+}
+
+#[test]
+fn accents_are_optional() {
+    for (title, said) in [
+        ("Déjà Vu", "deja vu"),
+        ("De\u{301}ja\u{300} Vu", "deja vu"),
+        ("Maçã", "maca"),
+        ("Coração", "coracao"),
+        ("Señorita", "senorita"),
+        ("Für Elise", "fur elise"),
+    ] {
+        assert_eq!(normalize(title), said);
+        assert_eq!(normalize(&title.to_uppercase()), said);
+    }
+}
+
 /// "hoolig" alone scores below ACCEPT: refused, not guessed. Naming the artist carries it.
 #[test]
 fn a_misheard_title_with_no_artist_named_is_not_guessed() {

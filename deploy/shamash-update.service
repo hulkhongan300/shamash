@@ -8,4 +8,6 @@ Requires=docker.service
 Type=oneshot
 # The folder holding deploy/compose.yaml and your .env.
 Environment=SHAMASH_DIR=/opt/shamash
+# A oneshot has no time limit of its own, so a pull that hangs would end the updates.
+TimeoutStartSec=15min
 ExecStart=/usr/local/bin/shamash-update

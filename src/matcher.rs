@@ -12,7 +12,7 @@ pub const MARGIN: f32 = 0.10;
 /// Same title by another artist within this gap of the winner => ask which artist.
 pub const ARTIST_GAP: f32 = 0.06;
 
-/// Lowercase, drop decorations and release-noise words; a leading bracket stays, as in "(I Can't Get No) Satisfaction".
+/// Lowercase, drop accents, decorations and release-noise words; a leading bracket stays, as in "(I Can't Get No) Satisfaction".
 pub fn normalize(text: &str) -> String {
     let mut kept = String::with_capacity(text.len());
     let mut started = false;
@@ -22,9 +22,11 @@ pub fn normalize(text: &str) -> String {
             '(' | '[' => aside = started,
             ')' | ']' => aside = false,
             _ if aside => {}
+            // The accents of a decomposed letter.
+            '\u{300}'..='\u{36f}' => {}
             c if c.is_alphanumeric() => {
                 started = true;
-                kept.push(c);
+                kept.push(unaccented(c));
             }
             _ => kept.push(' '),
         }
@@ -33,6 +35,26 @@ pub fn normalize(text: &str) -> String {
         return spelled_symbols(text);
     }
     noise_words(&kept).join(" ")
+}
+
+/// The base letter of an accented Latin one, since speech-to-text drops accents ("deja vu").
+fn unaccented(c: char) -> char {
+    match c {
+        'à'..='å' | 'ā' | 'ă' | 'ą' => 'a',
+        'ç' | 'ć' | 'č' => 'c',
+        'è'..='ë' | 'ē' | 'ė' | 'ę' | 'ě' => 'e',
+        'ğ' => 'g',
+        'ì'..='ï' | 'ī' | 'ı' => 'i',
+        'ł' => 'l',
+        'ñ' | 'ń' | 'ň' => 'n',
+        'ò'..='ö' | 'ø' | 'ō' | 'ő' => 'o',
+        'ř' => 'r',
+        'ś' | 'ş' | 'š' => 's',
+        'ù'..='ü' | 'ū' | 'ů' | 'ű' => 'u',
+        'ý' | 'ÿ' => 'y',
+        'ź' | 'ż' | 'ž' => 'z',
+        c => c,
+    }
 }
 
 /// A title that is only symbols ("?", "÷") as it is said aloud; punctuation elsewhere is noise.
@@ -97,28 +119,31 @@ fn spelled(word: &str) -> Option<String> {
     })
 }
 
+/// The words without release noise; the first word always stays, as in "Single Ladies" or "Stereo Hearts".
 fn noise_words(normalized: &str) -> Vec<&str> {
+    let mut first = true;
     normalized
         .split_whitespace()
         .filter(|w| {
-            !matches!(
-                *w,
-                "feat"
-                    | "ft"
-                    | "featuring"
-                    | "remaster"
-                    | "remastered"
-                    | "version"
-                    | "single"
-                    | "album"
-                    | "explicit"
-                    | "edit"
-                    | "mono"
-                    | "stereo"
-                    | "bonus"
-                    | "deluxe"
-                    | "anniversary"
-            )
+            std::mem::take(&mut first)
+                || !matches!(
+                    *w,
+                    "feat"
+                        | "ft"
+                        | "featuring"
+                        | "remaster"
+                        | "remastered"
+                        | "version"
+                        | "single"
+                        | "album"
+                        | "explicit"
+                        | "edit"
+                        | "mono"
+                        | "stereo"
+                        | "bonus"
+                        | "deluxe"
+                        | "anniversary"
+                )
         })
         .collect()
 }
@@ -133,7 +158,7 @@ fn is_filler(w: &str) -> bool {
 
 /// One Double Metaphone code per word, ASCII words only: `rphonetic` panics on "Échame".
 fn phonetic_key(s: &str) -> String {
-    let dm = DoubleMetaphone::default();
+    let dm = DoubleMetaphone::new(None);
     s.split_whitespace()
         .filter(|word| word.chars().all(|c| c.is_ascii_alphabetic()))
         .map(|word| dm.encode(word))
@@ -172,6 +197,83 @@ fn best_window(tokens: &[String], target: &str) -> (f32, usize, usize) {
     best
 }
 
+/// Words that name another recording of a song, when they stand in brackets after its title.
+const VERSIONS: [&str; 9] = [
+    "live",
+    "remix",
+    "acoustic",
+    "unplugged",
+    "instrumental",
+    "karaoke",
+    "demo",
+    "slowed",
+    "sped",
+];
+
+/// The words that set a recording apart: "Numb (Live in Texas)" gives "live in texas", a plain title or "(feat. X)" none.
+pub fn version(title: &str) -> Vec<String> {
+    let title = title.trim_start_matches(['(', '[']);
+    let aside = title.split_once(['(', '[']).map_or("", |(_, aside)| aside);
+    let words: Vec<String> = normalize(&aside.replace(['(', '['], " "))
+        .split(' ')
+        .map(String::from)
+        .collect();
+    if words.iter().any(|word| VERSIONS.contains(&word.as_str())) {
+        words
+    } else {
+        Vec::new()
+    }
+}
+
+/// Whether `said` asks for the version `title` is: a live one only if "live" was said, and always then.
+pub fn right_version(said: &str, title: &str) -> bool {
+    let (said, name, version) = (normalize(said), normalize(title), version(title));
+    let asked: Vec<&str> = said
+        .split(' ')
+        .filter(|word| VERSIONS.contains(word) && !name.split(' ').any(|named| named == *word))
+        .collect();
+    asked.is_empty() == version.is_empty()
+        && asked.iter().all(|word| version.iter().any(|v| v == word))
+}
+
+/// Title fragments of a copy, whose title names the artists it is not by.
+const COPIES: [&str; 4] = [
+    "tribute",
+    "karaoke",
+    "originally performed",
+    "in the style of",
+];
+
+/// Every name a song may be asked for by: the whole credit, each artist in it, and those featured in the title.
+fn credits(artist: &str, title: &str) -> Vec<String> {
+    let title = title.to_lowercase();
+    let featured = ["feat. ", "ft. "]
+        .iter()
+        .find_map(|marker| title.split_once(marker))
+        .filter(|_| !COPIES.iter().any(|copy| title.contains(copy)))
+        .map_or("", |(_, names)| names);
+    std::iter::once(artist)
+        .chain(
+            [artist, featured]
+                .into_iter()
+                .flat_map(|names| names.split([',', '&'])),
+        )
+        .map(spoken)
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+/// Whether two credits share an artist, as "Lady Gaga" and "Lady Gaga & Bradley Cooper" do.
+pub fn same_artist(a: &str, b: &str) -> bool {
+    let named = credits(b, "");
+    normalize(a) == normalize(b) || credits(a, "").iter().any(|name| named.contains(name))
+}
+
+/// Whether two `(artist, title)` pairs are one song, whichever recording of it.
+pub fn same_song(a: (&str, &str), b: (&str, &str)) -> bool {
+    normalize(a.1) == normalize(b.1) && same_artist(a.0, b.0)
+}
+
 /// How one catalog entry scored against the transcript.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Score {
@@ -189,16 +291,26 @@ pub fn score(transcript: &str, artist: &str, title: &str) -> Score {
         .split_whitespace()
         .map(String::from)
         .collect();
-    let (title, artist) = (spoken(title), spoken(artist));
-    let (ts, t0, tl) = best_window(&tokens, &title);
-    let (a_s, a0, al) = best_window(&tokens, &artist);
+    let (ts, t0, tl) = best_window(&tokens, &spoken(title));
 
     let mut explained = vec![false; tokens.len()];
     if ts >= 0.6 {
         explained[t0..t0 + tl].fill(true);
     }
-    if a_s >= 0.75 {
-        explained[a0..a0 + al].fill(true);
+    // Only a named artist scores; incidental letter overlap ranked covers above originals.
+    let mut artist_score = 0.0f32;
+    for name in credits(artist, title) {
+        let (found, start, len) = best_window(&tokens, &name);
+        if found >= 0.75 {
+            explained[start..start + len].fill(true);
+            artist_score = artist_score.max(found);
+        }
+    }
+    if right_version(transcript, title) {
+        let version = version(title);
+        for (token, explained) in tokens.iter().zip(&mut explained) {
+            *explained |= version.contains(token);
+        }
     }
     let content: Vec<usize> = (0..tokens.len())
         .filter(|&i| !is_filler(&tokens[i]))
@@ -207,8 +319,6 @@ pub fn score(transcript: &str, artist: &str, title: &str) -> Score {
         content.iter().filter(|&&i| !explained[i]).count() as f32 / content.len().max(1) as f32;
 
     let title_score = (ts * (1.0 - 0.8 * unexplained)).clamp(0.0, 1.0);
-    // Only a named artist scores; incidental letter overlap ranked covers above originals.
-    let artist_score = if a_s >= 0.75 { a_s } else { 0.0 };
     Score {
         title: title_score,
         artist: artist_score,
@@ -227,23 +337,42 @@ pub enum Verdict<'a, T> {
     NoMatch,
 }
 
-/// Decides between hits, de-duplicated on normalized artist and title.
+/// A title with nothing set aside in brackets and no featured artist.
+pub(crate) fn is_plain_title(title: &str) -> bool {
+    let lower = title.to_lowercase();
+    !lower.contains(['(', '['])
+        && !lower.contains(" feat.")
+        && !lower.contains(" feat ")
+        && !lower.contains(" ft.")
+}
+
+/// Decides between hits, one per song and in its plainest title; equal scores keep the order given.
 pub fn decide<'a, T>(
     transcript: &str,
     hits: &'a [T],
     key: impl Fn(&T) -> (&str, &str),
 ) -> Verdict<'a, T> {
-    let mut seen = std::collections::HashSet::new();
-    let mut scored: Vec<(Score, &T, String, String)> = Vec::new();
-    for h in hits {
-        let (a, t) = key(h);
-        let (na, nt) = (normalize(a), normalize(t));
-        if nt.is_empty() || !seen.insert((na.clone(), nt.clone())) {
-            continue;
+    let mut ranked: Vec<(Score, &T, String)> = hits
+        .iter()
+        .map(|hit| (hit, key(hit)))
+        .map(|(hit, (artist, title))| (score(transcript, artist, title), hit, normalize(title)))
+        .filter(|(_, _, title)| !title.is_empty())
+        .collect();
+    ranked.sort_by(|x, y| y.0.combined.total_cmp(&x.0.combined));
+    let mut scored: Vec<(Score, &T, String)> = Vec::new();
+    for hit in ranked {
+        let plain = |hit: &T| is_plain_title(key(hit).1);
+        match scored
+            .iter_mut()
+            .find(|kept| kept.2 == hit.2 && same_artist(key(kept.1).0, key(hit.1).0))
+        {
+            None => scored.push(hit),
+            Some(kept) if kept.0.combined == hit.0.combined && plain(hit.1) && !plain(kept.1) => {
+                *kept = hit;
+            }
+            Some(_) => {}
         }
-        scored.push((score(transcript, a, t), h, na, nt));
     }
-    scored.sort_by(|x, y| y.0.combined.total_cmp(&x.0.combined));
     let Some(top) = scored.first() else {
         return Verdict::NoMatch;
     };
@@ -254,13 +383,13 @@ pub fn decide<'a, T>(
     let rival_title = scored
         .iter()
         .skip(1)
-        .filter(|s| s.3 != top.3)
+        .filter(|s| s.2 != top.2)
         .map(|s| s.0.combined)
         .fold(0.0f32, f32::max);
     let same_title_other_artist: Vec<&T> = scored
         .iter()
         .skip(1)
-        .filter(|s| s.3 == top.3 && s.2 != top.2 && top.0.combined - s.0.combined < ARTIST_GAP)
+        .filter(|s| s.2 == top.2 && top.0.combined - s.0.combined < ARTIST_GAP)
         .map(|s| s.1)
         .collect();
 

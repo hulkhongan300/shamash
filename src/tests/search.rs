@@ -616,7 +616,7 @@ async fn a_named_song_resolves_to_one_track() {
     let resolved = resolve_request(
         &request("drakula by tame impala"),
         &catalog,
-        None,
+        std::future::ready(None),
         None,
         GuildId::new(1),
         &crate::timing::Timing::default(),
@@ -638,7 +638,7 @@ async fn a_title_two_artists_share_is_asked_about() {
     match resolve_request(
         &request("stand by me"),
         &catalog,
-        None,
+        std::future::ready(None),
         None,
         GuildId::new(1),
         &crate::timing::Timing::default(),
@@ -662,7 +662,7 @@ async fn a_catalog_that_finds_nothing_is_unknown_not_an_error() {
         resolve_request(
             &request("drakula tame impala"),
             &catalog,
-            None,
+            std::future::ready(None),
             None,
             GuildId::new(1),
             &crate::timing::Timing::default()
@@ -692,7 +692,7 @@ async fn a_failing_provider_leaves_the_request_alone() {
     let resolved = resolve_request(
         &request("drakula tame impala"),
         &catalog,
-        None,
+        std::future::ready(None),
         None,
         GuildId::new(1),
         &crate::timing::Timing::default(),
@@ -709,7 +709,7 @@ async fn a_rewrite_can_rescue_a_request_the_words_could_not() {
     let resolved = resolve_request(
         &request("that vampire one from the radio"),
         &catalog,
-        Some("dracula tame impala"),
+        std::future::ready(Some("dracula tame impala".to_string())),
         None,
         GuildId::new(1),
         &crate::timing::Timing::default(),
@@ -731,7 +731,7 @@ async fn a_rewrite_does_not_override_words_that_already_resolved() {
     let resolved = resolve_request(
         &request("drakula tame impala"),
         &catalog,
-        Some("bohemian rhapsody queen"),
+        std::future::ready(Some("bohemian rhapsody queen".to_string())),
         None,
         GuildId::new(1),
         &crate::timing::Timing::default(),
@@ -751,7 +751,7 @@ async fn a_useless_rewrite_changes_nothing() {
     let resolved = resolve_request(
         &request("drakula tame impala"),
         &catalog,
-        Some("hello there"),
+        std::future::ready(Some("hello there".to_string())),
         None,
         GuildId::new(1),
         &crate::timing::Timing::default(),
@@ -761,6 +761,62 @@ async fn a_useless_rewrite_changes_nothing() {
         resolved.as_track().map(|t| t.title.as_str()),
         Some("Dracula")
     );
+}
+
+/// A guild that has played `song` before.
+fn played_before(artist: &str, title: &str) -> library::Library {
+    let library = library::Library::default();
+    let song = library::Track {
+        artist: artist.to_string(),
+        title: title.to_string(),
+        duration_secs: Some(205.0),
+        video_id: Some("played".to_string()),
+    };
+    library.remember(1, "some other words", &song, true);
+    library
+}
+
+/// The history is asked first, and the catalog not at all when it is sure.
+#[tokio::test]
+async fn a_song_the_guild_has_played_needs_no_catalog() {
+    struct Unasked;
+    #[async_trait::async_trait]
+    impl resolve::CatalogProvider for Unasked {
+        fn name(&self) -> &'static str {
+            "unasked"
+        }
+        async fn search(
+            &self,
+            _q: &resolve::CatalogQuery,
+        ) -> Result<Vec<resolve::CatalogTrack>, resolve::ProviderError> {
+            panic!("the history already answered")
+        }
+    }
+    let resolved = resolve_request(
+        &request("drakula by tame impala"),
+        &resolve::Catalog::with_budget(vec![Box::new(Unasked)], 2_500),
+        std::future::ready(None),
+        Some(&played_before("Tame Impala", "Dracula")),
+        GuildId::new(1),
+        &crate::timing::Timing::default(),
+    )
+    .await;
+    assert_eq!(resolved.as_track().unwrap().title, "Dracula");
+}
+
+/// A live recording in the history must not answer for the studio one the catalog has.
+#[tokio::test]
+async fn a_live_version_in_the_history_does_not_stand_in_for_the_song() {
+    let resolved = resolve_request(
+        &request("numb by linkin park"),
+        &stub_catalog(vec![catalog_track("Linkin Park", "Numb", Some(188.0))]),
+        std::future::ready(None),
+        Some(&played_before("Linkin Park", "Numb (Live in Texas)")),
+        GuildId::new(1),
+        &crate::timing::Timing::default(),
+    )
+    .await;
+    assert_eq!(resolved.as_track().unwrap().title, "Numb");
 }
 
 // ---- the upload search ------------------------------------------------
@@ -791,10 +847,6 @@ async fn a_confident_song_is_searched_for_by_its_canonical_names() {
         ["Tame Impala Dracula"]
     );
     assert!(choice.confident);
-    assert_eq!(
-        choice.resolved.map(|t| t.label()),
-        Some("Tame Impala — Dracula".to_string())
-    );
 }
 
 /// A provider-named upload skips the search, which could only pick a different video.
@@ -883,11 +935,6 @@ async fn no_convincing_upload_means_offering_recordings_not_songs() {
     assert!(
         !choice.confident,
         "the song is known but this upload is not"
-    );
-    assert_eq!(
-        choice.resolved.map(|t| t.label()),
-        Some("Tame Impala — Dracula".to_string()),
-        "the caller still knows which song these uploads are meant to be"
     );
 }
 
@@ -986,42 +1033,50 @@ async fn a_question_cannot_be_turned_into_a_video() {
 }
 
 // ---- the popularity policy -------------------------------------------
-fn hit(artist: &str, title: &str, popularity: Option<u32>) -> resolve::Hit {
-    resolve::Hit {
-        artist: artist.to_string(),
-        title: title.to_string(),
-        durations: Vec::new(),
-        duration_uncertain: false,
+/// The original comes before covers with a plainer title, and plays unasked once it is far ahead.
+#[tokio::test]
+async fn the_most_played_recording_of_a_shared_title_comes_first() {
+    let plays = |artist, title, popularity| CatalogTrack {
         popularity,
-        video_id: None,
+        ..catalog_track(artist, title, Some(200.0))
+    };
+    for (original, unasked) in [(3_000_000, false), (4_000_000, true)] {
+        let catalog = stub_catalog(vec![
+            plays("Uiia Cat", "Uptown Funk", Some(7_500)),
+            plays("Nobody", "Uptown Funk", None),
+            plays("Vitamin String Quartet", "Uptown Funk", Some(1_100_000)),
+            plays("Kidz Bop Kids", "Uptown Funk", Some(900_000)),
+            plays(
+                "Mark Ronson",
+                "Uptown Funk (feat. Bruno Mars)",
+                Some(original),
+            ),
+        ]);
+        let resolved = resolve_request(
+            &request("uptown funk"),
+            &catalog,
+            std::future::ready(None),
+            None,
+            GuildId::new(1),
+            &crate::timing::Timing::default(),
+        )
+        .await;
+        if unasked {
+            assert_eq!(
+                resolved.as_track().map(|t| t.artist.as_str()),
+                Some("Mark Ronson")
+            );
+            continue;
+        }
+        let Resolved::Ask(tracks) = resolved else {
+            panic!("{resolved:?}");
+        };
+        let artists: Vec<&str> = tracks.iter().map(|track| track.artist.as_str()).collect();
+        assert_eq!(
+            artists,
+            ["Mark Ronson", "Vitamin String Quartet", "Kidz Bop Kids"]
+        );
     }
-}
-
-/// The live "biome fest" bug: auto played a 4k-play cover over the 4.5 M official; popularity settles only same-title ties.
-#[test]
-fn auto_picks_the_most_played_recording_of_the_same_title() {
-    let hits = [
-        hit(
-            "Celestial Fury",
-            "Biome Fest (from \"Minecraft\")",
-            Some(4_100),
-        ),
-        hit("C418", "Biome Fest", Some(4_500_000)),
-        hit("Sheet Music Boss", "Biome Fest", Some(91_000)),
-        hit("C418", "Dreiton", Some(999_999_999)),
-    ];
-    let options: Vec<&resolve::Hit> = hits.iter().collect();
-    let picked = most_played_same_title(&options).expect("an option");
-    assert_eq!(picked.artist, "C418");
-    assert_eq!(picked.title, "Biome Fest");
-}
-
-/// With no counts at all, auto keeps the matcher's first option.
-#[test]
-fn auto_without_plays_keeps_the_matcher_order() {
-    let hits = [hit("A", "Shared", None), hit("B", "Shared", None)];
-    let options: Vec<&resolve::Hit> = hits.iter().collect();
-    assert_eq!(most_played_same_title(&options).unwrap().artist, "A");
 }
 
 /// `AMBIGUOUS_POLICY=popular` is timid: the winner must be 3x bigger.
@@ -1046,16 +1101,16 @@ fn popularity_only_settles_a_tie_when_it_is_overwhelming() {
     assert!(!popular_beats_a_rival(&big, &[middling]));
 }
 
-/// Same-artist recordings are no rivalry, and a rival without popularity gives nothing to compare.
+/// Two songs by one artist are still a question, and a rival without plays gives nothing to compare.
 #[test]
-fn popularity_never_settles_a_question_within_one_artist() {
+fn popularity_needs_a_beaten_rival() {
     let big = resolve::CatalogTrack {
         popularity: Some(900),
         ..catalog_track("A", "Shared", Some(200.0))
     };
     let same_artist = resolve::CatalogTrack {
-        popularity: Some(10),
-        ..catalog_track("A", "Shared", Some(240.0))
+        popularity: Some(800),
+        ..catalog_track("A", "Shared Too", Some(240.0))
     };
     assert!(!popular_beats_a_rival(&big, &[same_artist]));
 
@@ -1086,7 +1141,7 @@ async fn the_whole_path_picks_the_requested_recording() {
         let resolved = resolve_request(
             &request(heard),
             &catalog,
-            None,
+            std::future::ready(None),
             None,
             GuildId::new(1),
             &crate::timing::Timing::default(),

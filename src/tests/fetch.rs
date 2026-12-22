@@ -200,7 +200,7 @@ async fn a_stream_that_stalls_falls_back_to_the_file() {
     assert_eq!(resolved, Source::File(cache), "the file is what plays");
 }
 
-/// A refused stream with nothing on disk plays yt-dlp's fresh stream, not a download. Needs network and yt-dlp (`--ignored`).
+/// A refused stream with nothing on disk plays a fresh stream, not a download. Needs network and yt-dlp (`--ignored`).
 #[tokio::test]
 #[ignore = "needs network and yt-dlp"]
 async fn a_refused_stream_plays_a_fresh_extraction() {
@@ -230,7 +230,8 @@ async fn a_refused_stream_plays_a_fresh_extraction() {
 /// A song that is already on disk never asks YouTube anything.
 #[tokio::test]
 async fn a_file_is_played_as_it_is() {
-    let path = PathBuf::from("/tmp/already-here.m4a");
+    let path = std::env::temp_dir().join("shamash-already-here.m4a");
+    tokio::fs::write(&path, AUDIO).await.expect("write");
     let timing = Timing::default();
     assert_eq!(
         resolve(
@@ -243,6 +244,40 @@ async fn a_file_is_played_as_it_is() {
         .expect("resolve"),
         Source::File(path)
     );
+}
+
+/// A queued file that was deleted must not be handed to the player, which would skip the song in silence.
+#[tokio::test]
+async fn a_file_that_is_gone_is_not_played() {
+    let dir = std::env::temp_dir().join("shamash-gone-test");
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    // Port 9 refuses, so the new download fails at once.
+    let resolved = resolve(
+        &Source::File(dir.join("abc.m4a")),
+        "http://127.0.0.1:9/abc",
+        &[],
+        &Timing::default(),
+    )
+    .await;
+    assert!(resolved.is_err(), "{resolved:?}");
+}
+
+/// A song on disk is not streamed again, even when its URL still serves.
+#[tokio::test]
+async fn a_streamed_song_repeats_from_its_file() {
+    let url = serve(Some(serves("206 Partial Content", AUDIO))).await;
+    let cache = std::env::temp_dir().join("shamash-repeat-test.m4a");
+    tokio::fs::write(&cache, AUDIO).await.expect("write");
+    let queued = Source::Stream {
+        url,
+        headers: HeaderMap::new(),
+        length: AUDIO.len() as u64,
+        cache: cache.clone(),
+    };
+    let resolved = resolve(&queued, "https://youtu.be/abc", &[], &Timing::default())
+        .await
+        .expect("resolve");
+    assert_eq!(resolved, Source::File(cache));
 }
 
 /// Surround and HE-AAC tracks outbid stereo AAC-LC on bitrate but don't decode.
@@ -286,9 +321,30 @@ fn the_streamed_format_is_decodable_and_carries_its_headers() {
     assert_eq!(picked.headers.get("range").unwrap(), "bytes=0-99");
 }
 
-/// Nothing decodable means download and transcode, not stream.
+/// A dub, a muxed video and a format with only an estimated size all outbid the original audio, and none may stream.
 #[test]
-fn a_video_with_nothing_decodable_offers_no_stream() {
+fn only_the_original_audio_of_known_size_is_streamed() {
+    let format = |id: &str, extra: serde_json::Value| {
+        let mut format = serde_json::json!({"ext": "m4a", "acodec": "mp4a.40.2", "vcodec": "none",
+            "abr": 200.0, "filesize": 100, "url": id, "http_headers": {}});
+        format
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        format
+    };
+    let json = serde_json::json!({"formats": [
+        format("dub", serde_json::json!({"language_preference": -1})),
+        format("muxed", serde_json::json!({"language_preference": 10, "vcodec": "avc1"})),
+        format("estimate", serde_json::json!({"language_preference": 10, "filesize": null, "filesize_approx": 99})),
+        format("original", serde_json::json!({"language_preference": 10, "abr": 129.0})),
+    ]});
+    assert_eq!(pick_streamable(&json).unwrap().url, "original");
+}
+
+/// Opus is downloaded, not streamed.
+#[test]
+fn a_video_with_only_opus_offers_no_stream() {
     let json = serde_json::json!({
         "formats": [
             {"ext": "webm", "acodec": "opus", "vcodec": "none", "filesize": 1, "url": "https://v/o"},
@@ -320,35 +376,32 @@ fn a_format_with_no_length_offers_no_stream() {
 }
 
 #[test]
-fn decodable_format_avoids_opus_and_prefers_aac() {
-    // Symphonia cannot decode Opus.
-    assert!(DECODABLE_FORMAT.contains("acodec!=opus"));
-    assert!(!DECODABLE_FORMAT.contains("[acodec=opus]"));
+fn the_download_prefers_aac_and_takes_opus_last() {
     assert!(DECODABLE_FORMAT.starts_with("bestaudio[acodec^=mp4a]"));
-    // Audio-only: a video stream would be silent.
-    for branch in DECODABLE_FORMAT.split('/') {
-        assert!(
-            branch.contains("bestaudio"),
-            "selector branch is not audio-only: {branch}"
-        );
-    }
+    assert!(DECODABLE_FORMAT.ends_with("/bestaudio"));
+}
+
+/// The player opens a downloaded WebM/Opus file with songbird's own probe and codecs.
+#[tokio::test]
+async fn songbird_decodes_a_webm_opus_file() {
+    use songbird::input::codecs::{get_codec_registry, get_probe};
+    let input =
+        songbird::input::Input::from(songbird::input::File::new("tests/fixtures/tone.webm"));
+    let mut playable = input
+        .make_playable_async(get_codec_registry(), get_probe())
+        .await
+        .expect("songbird must open the file");
+    let parsed = playable.parsed_mut().expect("a parsed input");
+    let packet = parsed.format.next_packet().expect("a packet");
+    let audio = parsed.decoder.decode(&packet).expect("decoded audio");
+    assert!(audio.frames() > 0);
 }
 
 #[test]
 fn each_song_downloads_to_its_own_file() {
     // A shared per-guild path let a second request overwrite the playing track.
-    let one = download_args(
-        "https://youtu.be/abc",
-        Path::new("/tmp/shamash-1"),
-        "abc",
-        DECODABLE_FORMAT,
-    );
-    let two = download_args(
-        "https://youtu.be/xyz",
-        Path::new("/tmp/shamash-1"),
-        "xyz",
-        DECODABLE_FORMAT,
-    );
+    let one = download_args("https://youtu.be/abc", Path::new("/tmp/shamash-1"), "abc");
+    let two = download_args("https://youtu.be/xyz", Path::new("/tmp/shamash-1"), "xyz");
     let output_of = |args: &[OsString]| {
         args.iter()
             .find(|a| a.to_string_lossy().contains("%(ext)s"))
@@ -366,12 +419,7 @@ fn each_song_downloads_to_its_own_file() {
 #[test]
 fn each_download_forces_a_real_one() {
     // yt-dlp skips existing outputs by default, passing off a stale file as fresh.
-    let args = download_args(
-        "https://youtu.be/abc",
-        Path::new("/tmp/shamash-1"),
-        "abc",
-        DECODABLE_FORMAT,
-    );
+    let args = download_args("https://youtu.be/abc", Path::new("/tmp/shamash-1"), "abc");
     let args: Vec<String> = args
         .iter()
         .map(|a| a.to_string_lossy().into_owned())
@@ -483,7 +531,6 @@ async fn a_subprocess_that_finishes_in_time_is_not_disturbed() {
 #[test]
 fn every_subprocess_has_a_bounded_budget() {
     assert_eq!(DOWNLOAD_TIMEOUT, Duration::from_secs(90));
-    assert_eq!(TRANSCODE_TIMEOUT, Duration::from_secs(60));
 }
 
 #[tokio::test]
@@ -549,20 +596,41 @@ async fn pruning_never_deletes_a_queued_songs_audio() {
     assert_eq!(left.len(), 13, "nothing was in use to prune: {left:?}");
 }
 
-/// Once the songs leave the queue the cache shrinks again.
+/// A cached song about to be queued is no longer the oldest, so a prune that does not know of it leaves it alone.
 #[tokio::test]
-async fn pruning_resumes_once_the_songs_are_no_longer_queued() {
-    let dir = std::env::temp_dir().join("shamash-prune-after-test");
+async fn a_cache_hit_survives_a_prune_that_missed_it() {
+    let dir = std::env::temp_dir().join("shamash-prune-hit-test");
     let _ = tokio::fs::remove_dir_all(&dir).await;
     tokio::fs::create_dir_all(&dir).await.expect("create dir");
-    for i in 0..(KEEP_FILES + 4) {
+    for i in 0..(KEEP_FILES + 1) {
         tokio::fs::write(dir.join(format!("song{i}.m4a")), b"audio")
             .await
             .expect("write");
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
+    let hit = fetch("song0", "", &dir, &[], &Timing::default())
+        .await
+        .expect("a cache hit");
     prune(&dir, &[]).await;
-    assert_eq!(names_in(&dir).await.len(), KEEP_FILES);
+    assert!(hit.cache().exists(), "{:?}", names_in(&dir).await);
+}
+
+/// What a killed download leaves behind goes, but one still being written stays.
+#[tokio::test]
+async fn pruning_deletes_only_abandoned_part_files() {
+    let dir = std::env::temp_dir().join("shamash-prune-part-test");
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    tokio::fs::create_dir_all(&dir).await.expect("create dir");
+    for name in ["old.m4a.part", "new.m4a.part"] {
+        tokio::fs::write(dir.join(name), b"half")
+            .await
+            .expect("write");
+    }
+    std::fs::File::open(dir.join("old.m4a.part"))
+        .and_then(|file| file.set_modified(std::time::SystemTime::now() - ABANDONED * 2))
+        .expect("age the file");
+    prune(&dir, &[]).await;
+    assert_eq!(names_in(&dir).await, ["new.m4a.part"]);
 }
 
 /// The file names left in a directory, for readable assertions.
@@ -574,33 +642,6 @@ async fn names_in(dir: &Path) -> Vec<String> {
     }
     left.sort();
     left
-}
-
-/// Opus-only fallback transcodes to WAV. Needs ffmpeg (`--ignored`).
-#[tokio::test]
-#[ignore = "needs ffmpeg"]
-async fn transcodes_opus_to_a_decodable_wav() {
-    let dir = std::env::temp_dir().join("shamash-transcode-test");
-    tokio::fs::create_dir_all(&dir).await.expect("create dir");
-
-    // Stand in for the Opus download that triggers the fallback.
-    let source = dir.join("src.webm");
-    let made = Command::new("ffmpeg")
-        .args(["-nostdin", "-loglevel", "error", "-y", "-f", "lavfi"])
-        .args(["-i", "sine=frequency=440:duration=2", "-c:a", "libopus"])
-        .arg(&source)
-        .output()
-        .await
-        .expect("run ffmpeg");
-    assert!(made.status.success(), "could not build the test source");
-
-    let dest = dir.join("track.wav");
-    transcode(&source, &dest).await.expect("transcode");
-
-    let header = tokio::fs::read(&dest).await.expect("read");
-    assert_eq!(&header[0..4], b"RIFF", "the result must be a WAV file");
-    assert_eq!(&header[8..12], b"WAVE");
-    assert!(header.len() > 44, "the WAV must contain audio");
 }
 
 /// Two downloads keep their own audio. Needs network and yt-dlp (`--ignored`).

@@ -55,9 +55,9 @@ leaves the host.
 1. In the [Discord developer portal](https://discord.com/developers/applications),
    create an application and add a bot. Copy its token.
 2. Invite it with the `bot` and `applications.commands` scopes, and the
-   **Connect**, **Speak**, **View Channel** and **Send Messages** permissions.
-   No privileged intents are needed: the bot uses only `GUILDS` and
-   `GUILD_VOICE_STATES`.
+   **Connect**, **Speak**, **View Channel**, **Send Messages**, **Embed
+   Links** and **Read Message History** permissions. No privileged intents are
+   needed.
 3. In Discord, turn on Developer Mode. Then right-click the voice channel the
    bot should listen in, and the text channel it should write to, and choose
    **Copy Channel ID** for each.

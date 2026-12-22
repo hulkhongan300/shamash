@@ -96,4 +96,16 @@ mod demo_tests {
     fn a_control_word_is_not_a_song() {
         assert_eq!(says("groovy stop")["control"], "stop");
     }
+
+    /// The page looks each control up by name, and shows "undefined" for one it lacks.
+    #[test]
+    fn the_page_describes_every_control() {
+        let page = include_str!("../index.html");
+        for control in [
+            "stop", "skip", "lock", "unlock", "version", "pause", "resume",
+        ] {
+            assert_eq!(says(&format!("groovy {control}"))["control"], control);
+            assert!(page.contains(&format!("{control}: \"")), "{control}");
+        }
+    }
 }
