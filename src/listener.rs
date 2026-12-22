@@ -11,9 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 
-/// Mono sample rate songbird decodes to.
-pub const LISTEN_SAMPLE_RATE: u32 = 16_000;
-/// One 20 ms Discord packet.
+/// One 20 ms Discord packet at the 16 kHz songbird decodes to.
 pub const FRAME_SAMPLES: usize = 320;
 
 /// -40 dBFS; only a `VOICE_DIAG` hint, the voice detector ignores level.
@@ -56,6 +54,15 @@ impl EventHandler for SpeakingHandler {
 /// i16 PCM to f32 in [-1, 1].
 pub fn to_f32(frame: &[i16]) -> Vec<f32> {
     frame.iter().map(|s| f32::from(*s) / 32768.0).collect()
+}
+
+/// The audio of one packet; for a `lost` one songbird makes up 120 ms instead of 20.
+fn packet_audio(pcm: &[i16], lost: bool) -> &[i16] {
+    if lost {
+        &pcm[..pcm.len().min(FRAME_SAMPLES)]
+    } else {
+        pcm
+    }
 }
 
 /// Splits a tick per speaker; silent ones get zeros, since Discord sends no silence and an utterance could never end.
@@ -209,15 +216,18 @@ impl EventHandler for VoiceTickHandler {
                 .filter(|data| data.decoded_voice.as_ref().is_some_and(|v| !v.is_empty()))
                 .count();
             let split = split_tick(
-                tick.speaking
-                    .iter()
-                    .map(|(ssrc, data)| (*ssrc, data.decoded_voice.as_deref())),
+                tick.speaking.iter().map(|(ssrc, data)| {
+                    let pcm = data.decoded_voice.as_deref();
+                    (
+                        *ssrc,
+                        pcm.map(|pcm| packet_audio(pcm, data.packet.is_none())),
+                    )
+                }),
                 tick.silent.iter().copied(),
             );
             self.record(&split, voiced);
-            if !split.is_empty() {
-                let _ = self.tx.send(split);
-            }
+            // Sent even when empty: a speaker missing from a tick has left.
+            let _ = self.tx.send(split);
         }
         // Must stay `None`: returning the event unregisters the handler and deafens the bot.
         None

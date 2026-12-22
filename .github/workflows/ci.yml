@@ -14,15 +14,11 @@ jobs:
   check:
     name: fmt + clippy + test
     runs-on: ubuntu-latest
-    # The same Debian and Rust as the Docker image's build stage. Packages come
-    # from Debian's mirrors, not Ubuntu's: on 2026-11-11 the runners could not
-    # reach security.ubuntu.com for hours and every run failed installing them.
+    # The Docker build stage's Debian and Rust; the runners cannot always reach Ubuntu's own mirrors.
     container: rust:1.98-trixie
     steps:
       - uses: actions/checkout@v4
-      # `transcribe-cpp` is built with its `vulkan` feature, and ggml's Vulkan
-      # backend compiles compute shaders at build time: it needs cmake, the
-      # Vulkan headers, `glslc` and the SPIR-V headers. libopus is songbird's.
+      # ggml's Vulkan backend compiles its shaders at build time, hence `glslc` and the headers; libopus is songbird's.
       - name: Install system dependencies
         run: |
           apt-get -o Acquire::Retries=5 update
@@ -36,3 +32,6 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Test
         run: cargo test --all-targets
+      # A crate of its own that borrows src/parser.rs and src/matcher.rs, so the steps above never build it.
+      - name: Test the web demo
+        run: cargo test --locked --manifest-path web/Cargo.toml

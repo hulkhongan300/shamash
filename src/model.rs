@@ -6,10 +6,6 @@ use std::path::{Path, PathBuf};
 pub const DEFAULT_MODEL_ID: &str =
     "handy-computer/whisper-large-v3-turbo-gguf/whisper-large-v3-turbo-Q8_0.gguf";
 
-/// Parakeet TDT 0.6B v2 Q8_0: ~10x faster, English only, worse at names.
-pub const ENGLISH_MODEL_ID: &str =
-    "handy-computer/parakeet-tdt-0.6b-v2-gguf/parakeet-tdt-0.6b-v2-Q8_0.gguf";
-
 /// Fast-loading wake model, also the Handy engine's default (it loads per utterance).
 pub const SMALL_MODEL_ID: &str =
     "handy-computer/parakeet-tdt_ctc-110m-gguf/parakeet-tdt_ctc-110m-Q8_0.gguf";
@@ -18,7 +14,7 @@ pub const SMALL_MODEL_ID: &str =
 pub const REQUEST_PROMPT: &str =
     "Groovy, play Dracula by Tame Impala. Play Bohemian Rhapsody by Queen.";
 
-/// Resolves a path, a catalogue id (`org/<repo>/<file>.gguf`), or a bare cached filename.
+/// Resolves a path or a catalogue id (`org/<repo>/<file>.gguf`).
 pub fn resolve(spec: &str) -> anyhow::Result<PathBuf> {
     resolve_in(&hf_cache_dir(), spec)
 }
@@ -29,40 +25,17 @@ fn resolve_in(cache: &Path, spec: &str) -> anyhow::Result<PathBuf> {
         return Ok(direct.to_path_buf());
     }
 
-    let (repo, file) = match spec.split_once('/') {
-        Some((org, rest)) => match rest.split_once('/') {
-            Some((repo, file)) => (format!("{org}/{repo}"), file),
-            None => (String::new(), rest),
-        },
-        None => (String::new(), spec),
-    };
-
-    let candidates: Vec<PathBuf> = if repo.is_empty() {
-        snapshot_dirs(cache)
+    if let [org, repo, file] = spec.splitn(3, '/').collect::<Vec<_>>()[..] {
+        let base = cache.join(format!("models--{org}--{repo}"));
+        // `refs/main` may name a revision no longer on disk.
+        let current = current_revision(&base).map(|revision| base.join("snapshots").join(revision));
+        let found = current
             .into_iter()
-            .map(|d| d.join(file))
-            .collect()
-    } else {
-        vec![
-            cache
-                .join(format!("models--{}", repo.replace('/', "--")))
-                .join("snapshots")
-                .join(current_revision(cache, &repo).unwrap_or_default())
-                .join(file),
-        ]
-    };
-
-    if let Some(path) = candidates.iter().find(|p| p.is_file()) {
-        return Ok(path.clone());
-    }
-    // `refs/main` may name a revision no longer on disk.
-    if !repo.is_empty() {
-        let base = cache.join(format!("models--{}", repo.replace('/', "--")));
-        for snapshot in snapshot_dirs(&base) {
-            let path = snapshot.join(file);
-            if path.is_file() {
-                return Ok(path);
-            }
+            .chain(snapshot_dirs(&base))
+            .map(|snapshot| snapshot.join(file))
+            .find(|path| path.is_file());
+        if let Some(path) = found {
+            return Ok(path);
         }
     }
 
@@ -81,15 +54,11 @@ fn hf_cache_dir() -> PathBuf {
     PathBuf::from(home).join(".cache/huggingface/hub")
 }
 
-fn current_revision(cache: &Path, repo: &str) -> Option<String> {
-    std::fs::read_to_string(
-        cache
-            .join(format!("models--{}", repo.replace('/', "--")))
-            .join("refs/main"),
-    )
-    .ok()
-    .map(|s| s.trim().to_string())
-    .filter(|s| !s.is_empty())
+fn current_revision(repo_cache: &Path) -> Option<String> {
+    std::fs::read_to_string(repo_cache.join("refs/main"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 /// Sorted, so the pick does not depend on directory order.

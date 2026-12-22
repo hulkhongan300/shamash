@@ -10,7 +10,7 @@ fn songs_are_read_from_a_real_youtube_music_response() {
     let songs = parse_songs(&body);
     assert!(!songs.is_empty(), "no songs parsed");
 
-    // The JENNIE remix is listed first and must not win.
+    // The JENNIE version is listed first and must not win.
     let hits = merge(songs.clone());
     let best = &hits[0];
     assert_eq!(best.title, "Dracula", "{hits:?}");
@@ -232,14 +232,16 @@ fn a_length_nobody_agrees_on_is_marked_uncertain() {
     );
 }
 
-/// "Song" and "Song (Live)" are one song.
+/// A remaster is the same recording; a live one is not, or asking for it would play the studio one.
 #[test]
 fn merging_de_dupes_on_the_normalized_song() {
     let hits = merge(vec![
         track("Queen", "Don't Stop Me Now", Some(214.0)),
+        track("Queen", "Don't Stop Me Now (2011 Remaster)", Some(214.0)),
         track("Queen", "Don't Stop Me Now (Live)", Some(228.0)),
     ]);
-    assert_eq!(hits.len(), 1);
+    let titles: Vec<&str> = hits.iter().map(|hit| hit.title.as_str()).collect();
+    assert_eq!(titles, ["Don't Stop Me Now", "Don't Stop Me Now (Live)"]);
 }
 
 #[test]
@@ -449,8 +451,8 @@ async fn one_slow_lookup_does_not_turn_the_catalog_off() {
     );
 }
 
-/// Three failures open the breaker; recovery is half-open (one probe).
-#[tokio::test]
+/// Three failures open the breaker; after its window one more failure opens it again.
+#[tokio::test(start_paused = true)]
 async fn the_breaker_opens_after_repeated_failures_and_half_opens_afterwards() {
     let guard = Guard::new(Rate::new(10.0, 10.0));
     assert!(!guard.is_open().await, "a fresh guard is closed");
@@ -459,14 +461,13 @@ async fn the_breaker_opens_after_repeated_failures_and_half_opens_afterwards() {
         guard.record(Err(ProviderError::Unavailable)).await;
     }
     assert!(guard.is_open().await, "three failures open it");
+    tokio::time::advance(BREAKER_OPEN - Duration::from_secs(1)).await;
+    assert!(guard.is_open().await, "it stays open for its window");
 
-    // Nothing but time closes it, and there is no time to wait here.
-    let waited = tokio::time::timeout(Duration::from_millis(50), async {}).await;
-    assert!(waited.is_ok());
-    assert!(
-        guard.is_open().await,
-        "the breaker stays open until its window passes"
-    );
+    tokio::time::advance(BREAKER_JITTER + Duration::from_secs(2)).await;
+    assert!(!guard.is_open().await, "then asks again");
+    guard.record(Err(ProviderError::Unavailable)).await;
+    assert!(guard.is_open().await, "and one failure is enough now");
 }
 
 /// A success closes it again.
@@ -555,6 +556,34 @@ fn songs_are_found_inside_innertubes_arrays() {
     assert_eq!(tracks[0].duration_secs, Some(206.0));
     assert_eq!(tracks[0].popularity, Some(217_000_000));
     assert_eq!(tracks[0].video_id.as_deref(), Some("cuMuMnCRfqk"));
+}
+
+/// Every credited artist is kept, and an album called "25" is not a running time.
+#[test]
+fn a_row_keeps_every_artist_and_only_a_clock_is_a_length() {
+    let row = |runs: &[&str]| {
+        let runs: Vec<_> = runs
+            .iter()
+            .map(|text| serde_json::json!({"text": text}))
+            .collect();
+        let column = |runs: serde_json::Value| serde_json::json!({"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": runs}}});
+        serde_json::json!({
+            "flexColumns": [column(serde_json::json!([{"text": "Shallow"}])), column(runs.into())],
+            "playlistItemData": {"videoId": "x"},
+        })
+    };
+    let duet = song(&row(&[
+        "Lady Gaga",
+        " & ",
+        "Bradley Cooper",
+        " \u{2022} ",
+        "3:36",
+    ]))
+    .unwrap();
+    assert_eq!(duet.artist, "Lady Gaga & Bradley Cooper");
+    assert_eq!(duet.duration_secs, Some(216.0));
+    let no_length = song(&row(&["Adele", " \u{2022} ", "25"])).unwrap();
+    assert_eq!(no_length.duration_secs, None);
 }
 
 /// All four count formats parse to the same number.

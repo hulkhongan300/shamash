@@ -56,7 +56,7 @@ fn a_late_page_turn_cannot_reopen_an_answered_question() {
 
     let mut turned = ask.clone();
     turned.page = 1;
-    asks.clear(guild);
+    assert!(asks.close(guild, MessageId::new(2)));
     asks.set(guild, turned.clone());
     assert!(asks.lock().get(&guild).is_none(), "answered stays answered");
 
@@ -132,7 +132,7 @@ async fn a_request_in_flight_does_not_hold_the_playback_lock() {
     let queue = Queue::default();
 
     // What `resolve_and_queue` holds across the search and the download.
-    let (_serialised, _started_at) = coordination.begin(guild).await;
+    let _serialised = coordination.begin(guild).await;
 
     // What a Skip press needs, while that request is still in flight.
     let lock = coordination.busy(guild);
@@ -145,25 +145,6 @@ async fn a_request_in_flight_does_not_hold_the_playback_lock() {
     assert_eq!(queue.pending(), 0);
 }
 
-/// A download can take the playback lock itself, so it never runs inside it.
-#[tokio::test]
-async fn a_download_can_take_the_playback_lock_itself() {
-    let guild = GuildId::new(7);
-    let coordination = Coordination::default();
-    let probe = LockProbe {
-        coordination: coordination.clone(),
-    };
-    probe
-        .fetch(
-            guild,
-            &candidate("https://youtu.be/x"),
-            &[],
-            &Timing::default(),
-        )
-        .await
-        .unwrap();
-}
-
 /// A request still downloading when Stop was pressed must not queue its song.
 #[tokio::test]
 async fn stop_cancels_a_request_that_is_still_downloading() {
@@ -171,18 +152,12 @@ async fn stop_cancels_a_request_that_is_still_downloading() {
     let coordination = Coordination::default();
     let queue = Queue::default();
 
-    let (_serialised, started_at) = coordination.begin(guild).await;
+    let ticket = coordination.generations.now(guild);
     // What `stop` does first, before it takes the playback lock.
-    coordination.cancel(guild);
+    coordination.generations.bump(guild);
 
     let outcome = coordination
-        .commit(
-            guild,
-            &queue,
-            queued("Dracula"),
-            started_at,
-            &Timing::default(),
-        )
+        .commit(guild, &queue, queued("Dracula"), ticket, &Timing::default())
         .await;
     assert_eq!(
         outcome,
@@ -198,17 +173,11 @@ async fn an_uncancelled_request_still_queues_and_starts() {
     let guild = GuildId::new(7);
     let coordination = Coordination::default();
     let queue = Queue::default();
-    let (_serialised, started_at) = coordination.begin(guild).await;
+    let ticket = coordination.generations.now(guild);
 
     assert_eq!(
         coordination
-            .commit(
-                guild,
-                &queue,
-                queued("Dracula"),
-                started_at,
-                &Timing::default()
-            )
+            .commit(guild, &queue, queued("Dracula"), ticket, &Timing::default())
             .await,
         Commit::Played { starting: true }
     );
@@ -221,26 +190,14 @@ async fn a_second_song_waits_rather_than_starting() {
     let guild = GuildId::new(7);
     let coordination = Coordination::default();
     let queue = Queue::default();
-    let (_serialised, started_at) = coordination.begin(guild).await;
+    let ticket = coordination.generations.now(guild);
 
     coordination
-        .commit(
-            guild,
-            &queue,
-            queued("First"),
-            started_at,
-            &Timing::default(),
-        )
+        .commit(guild, &queue, queued("First"), ticket, &Timing::default())
         .await;
     assert_eq!(
         coordination
-            .commit(
-                guild,
-                &queue,
-                queued("Second"),
-                started_at,
-                &Timing::default()
-            )
+            .commit(guild, &queue, queued("Second"), ticket, &Timing::default())
             .await,
         Commit::Played { starting: false }
     );
@@ -253,21 +210,40 @@ async fn a_request_started_after_a_stop_is_not_cancelled_by_it() {
     let guild = GuildId::new(7);
     let coordination = Coordination::default();
     let queue = Queue::default();
-    coordination.cancel(guild);
+    coordination.generations.bump(guild);
 
-    let (_serialised, started_at) = coordination.begin(guild).await;
+    let ticket = coordination.generations.now(guild);
     assert_eq!(
         coordination
-            .commit(
-                guild,
-                &queue,
-                queued("Dracula"),
-                started_at,
-                &Timing::default()
-            )
+            .commit(guild, &queue, queued("Dracula"), ticket, &Timing::default())
             .await,
         Commit::Played { starting: true }
     );
+}
+
+/// Pressed while a request is still in line, Stop has to reach it too.
+#[tokio::test]
+async fn stop_cancels_a_request_waiting_its_turn() {
+    let guild = GuildId::new(7);
+    let coordination = Coordination::default();
+    let queue = Queue::default();
+    let first = coordination.begin(guild).await;
+
+    let waiting = tokio::spawn({
+        let (coordination, queue) = (coordination.clone(), queue.clone());
+        let ticket = coordination.generations.now(guild);
+        async move {
+            let _turn = coordination.begin(guild).await;
+            coordination
+                .commit(guild, &queue, queued("Second"), ticket, &Timing::default())
+                .await
+        }
+    });
+    coordination.generations.bump(guild);
+    drop(first);
+
+    assert_eq!(waiting.await.unwrap(), Commit::Cancelled);
+    assert!(queue.is_idle());
 }
 
 /// Two requests for one guild run in order rather than overlapping.
@@ -281,7 +257,7 @@ async fn two_requests_for_one_guild_are_served_in_order() {
         let coordination = coordination.clone();
         let order = Arc::clone(&order);
         async move {
-            let (_guard, _at) = coordination.begin(guild).await;
+            let _guard = coordination.begin(guild).await;
             order.lock().unwrap().push("first");
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
@@ -294,7 +270,7 @@ async fn two_requests_for_one_guild_are_served_in_order() {
         let coordination = coordination.clone();
         let order = Arc::clone(&order);
         async move {
-            let (_guard, _at) = coordination.begin(guild).await;
+            let _guard = coordination.begin(guild).await;
             order.lock().unwrap().push("second");
         }
     });
@@ -308,7 +284,7 @@ async fn two_requests_for_one_guild_are_served_in_order() {
 #[tokio::test]
 async fn requests_for_different_guilds_do_not_wait() {
     let coordination = Coordination::default();
-    let (_one, _at) = coordination.begin(GuildId::new(1)).await;
+    let _one = coordination.begin(GuildId::new(1)).await;
     let other = coordination.busy(GuildId::new(2));
     tokio::time::timeout(Duration::from_millis(500), other.lock_owned())
         .await
@@ -321,46 +297,17 @@ async fn a_queue_that_filled_up_while_downloading_is_reported() {
     let guild = GuildId::new(7);
     let coordination = Coordination::default();
     let queue = Queue::default();
-    let (_serialised, started_at) = coordination.begin(guild).await;
+    let ticket = coordination.generations.now(guild);
     for i in 0..crate::queue::MAX_QUEUE {
         assert!(queue.push(queued(&format!("filler{i}"))));
     }
 
     assert_eq!(
         coordination
-            .commit(
-                guild,
-                &queue,
-                queued("Dracula"),
-                started_at,
-                &Timing::default()
-            )
+            .commit(guild, &queue, queued("Dracula"), ticket, &Timing::default())
             .await,
         Commit::QueueFull
     );
-}
-
-/// Records whether the playback lock was free while it ran.
-struct LockProbe {
-    coordination: Coordination,
-}
-
-#[async_trait]
-impl AudioFetcher for LockProbe {
-    async fn fetch(
-        &self,
-        guild_id: GuildId,
-        found: &search::Candidate,
-        _in_use: &[std::path::PathBuf],
-        _timing: &Timing,
-    ) -> anyhow::Result<Queued> {
-        let lock = self.coordination.busy(guild_id);
-        let guard = tokio::time::timeout(Duration::from_millis(500), lock.lock_owned())
-            .await
-            .expect("the playback lock was held while the audio downloaded");
-        drop(guard);
-        Ok(queued(found.title()))
-    }
 }
 
 fn upload(title: Option<&str>, channel: Option<&str>, id: &str) -> search::Candidate {
@@ -502,6 +449,23 @@ fn asking_again_leaves_out_the_wrong_song() {
     assert_eq!(offered, vec![catalog("Madvillain", "All Caps", None)]);
 }
 
+/// A wrong live version leaves the studio one on offer, and a new credit still names the old artist.
+#[test]
+fn asking_again_tells_recordings_and_credits_apart() {
+    let wrong = crate::library::Track {
+        artist: "Lady Gaga".to_string(),
+        title: "Shallow (Live)".to_string(),
+        duration_secs: None,
+        video_id: None,
+    };
+    let studio = catalog("Lady Gaga & Bradley Cooper", "Shallow", None);
+    let live = catalog("Lady Gaga & Bradley Cooper", "Shallow (Live)", None);
+    assert_eq!(
+        without_wrong(vec![studio.clone(), live], Some(&wrong)),
+        vec![studio]
+    );
+}
+
 /// The wrong song stays when it is the only option, and nothing is dropped without one.
 #[test]
 fn asking_again_never_leaves_an_empty_question() {
@@ -550,41 +514,6 @@ fn u16_at(wav: &[u8], offset: usize) -> u16 {
         .unwrap()
 }
 
-/// The tone must survive songbird's probe, which only decodes because of our direct symphonia dependency.
-#[test]
-fn songbird_can_probe_and_decode_the_tone() {
-    use symphonia::core::codecs::DecoderOptions;
-    use symphonia::core::formats::FormatOptions;
-    use symphonia::core::io::MediaSourceStream;
-    use symphonia::core::meta::MetadataOptions;
-    use symphonia::default::{get_codecs, get_probe};
-
-    let wav = beep_wav(Tone::Wake.frequency());
-    let source = MediaSourceStream::new(Box::new(std::io::Cursor::new(wav)), Default::default());
-    let mut probed = get_probe()
-        .format(
-            &symphonia::core::probe::Hint::new(),
-            source,
-            &FormatOptions::default(),
-            &MetadataOptions::default(),
-        )
-        .expect("songbird's probe must recognise the tone");
-    let track = probed
-        .format
-        .default_track()
-        .expect("the tone must expose a track");
-    let mut decoder = get_codecs()
-        .make(&track.codec_params, &DecoderOptions::default())
-        .expect("the pcm decoder must be registered");
-
-    let mut packets = 0;
-    while let Ok(packet) = probed.format.next_packet() {
-        decoder.decode(&packet).expect("pcm packet must decode");
-        packets += 1;
-    }
-    assert!(packets > 0, "the tone must decode to audio samples");
-}
-
 #[test]
 fn beep_is_a_playable_wav_header() {
     let wav = beep_wav(Tone::Wake.frequency());
@@ -627,17 +556,6 @@ fn beep_holds_audible_tone_for_the_requested_duration() {
         left.eq(right),
         "both channels carry the same tone, so it plays centred"
     );
-}
-
-fn candidate(url: &str) -> search::Candidate {
-    search::Candidate {
-        title: Some("Dracula".to_string()),
-        url: url.to_string(),
-        view_count: Some(1),
-        duration: Some(206.0),
-        channel: Some("Tame Impala".to_string()),
-        id: None,
-    }
 }
 
 #[test]
@@ -713,7 +631,7 @@ fn the_miss_tone_is_tellable_from_both_acknowledgements() {
     assert!(miss < Tone::Wake.frequency());
 }
 
-/// Every tone must decode, or the message silently never arrives.
+/// Every tone must survive songbird's probe, which only decodes because of our direct symphonia dependency.
 #[test]
 fn every_tone_decodes() {
     use symphonia::core::formats::FormatOptions;
@@ -735,10 +653,11 @@ fn every_tone_decodes() {
             )
             .expect("the probe must recognise the tone");
         let track = probed.format.default_track().expect("a track");
-        let _decoder = get_codecs()
+        let mut decoder = get_codecs()
             .make(&track.codec_params, &Default::default())
             .expect("the pcm decoder must be registered");
-        assert!(probed.format.next_packet().is_ok(), "{tone:?} must decode");
+        let packet = probed.format.next_packet().expect("a packet");
+        decoder.decode(&packet).expect("the tone must decode");
     }
 }
 
@@ -761,53 +680,17 @@ fn every_failure_says_what_was_heard_and_what_to_do() {
             "The queue is full, so “dracula by tame impala” wasn’t added. \
                  Skip or stop something first, then ask again.",
         ),
+        (
+            Problem::NoAlbum,
+            "I heard “dracula by tame impala”, but couldn’t find an album by that name. \
+                 Try “play the album <title> by <artist>”.",
+        ),
     ] {
         let failure = Failure::new(problem, anyhow::anyhow!("because"));
         assert_eq!(failure.message("dracula by tame impala"), expected);
     }
 }
 
-/// The three failures must read differently as prose too.
-#[test]
-fn the_three_failures_read_differently() {
-    let heard = "dracula by tame impala";
-    let said = |problem| Failure::new(problem, anyhow::anyhow!("because")).message(heard);
-    assert_ne!(said(Problem::NoMatch), said(Problem::FetchFailed));
-    assert_ne!(said(Problem::NoMatch), said(Problem::QueueFull));
-    assert_ne!(said(Problem::FetchFailed), said(Problem::QueueFull));
-}
-
-/// The ready tone must decode too, or a ready model is announced in silence.
-#[test]
-fn the_ready_tone_decodes_too() {
-    use symphonia::core::codecs::DecoderOptions;
-    use symphonia::core::formats::FormatOptions;
-    use symphonia::core::io::MediaSourceStream;
-    use symphonia::core::meta::MetadataOptions;
-    use symphonia::default::{get_codecs, get_probe};
-
-    let wav = beep_wav(Tone::Ready.frequency());
-    let source = MediaSourceStream::new(Box::new(std::io::Cursor::new(wav)), Default::default());
-    let mut probed = get_probe()
-        .format(
-            &symphonia::core::probe::Hint::new(),
-            source,
-            &FormatOptions::default(),
-            &MetadataOptions::default(),
-        )
-        .expect("songbird's probe must recognise the ready tone");
-    let track = probed.format.default_track().expect("a track");
-    let mut decoder = get_codecs()
-        .make(&track.codec_params, &DecoderOptions::default())
-        .expect("the pcm decoder must be registered");
-
-    let mut packets = 0;
-    while let Ok(packet) = probed.format.next_packet() {
-        decoder.decode(&packet).expect("pcm packet must decode");
-        packets += 1;
-    }
-    assert!(packets > 0, "the ready tone must decode to audio samples");
-}
 fn song_offer(artist: &str, title: &str) -> Offer {
     Offer::Song {
         track: resolve::CatalogTrack {
@@ -869,15 +752,6 @@ fn a_short_list_pages_without_overrunning() {
     assert!(beyond.page().is_empty());
 }
 
-/// The ownership rule on its own, so it can be tested without a player.
-fn asks_answers(asks: &Asks, guild_id: GuildId, user: UserId) -> bool {
-    match asks.lock().get(&guild_id).map(|ask| ask.owner) {
-        Some(Owner::User(asker)) => asker == user,
-        Some(Owner::Voice) => true,
-        None => false,
-    }
-}
-
 /// Next page has to say no on the last page rather than render an empty one.
 #[test]
 fn the_last_page_has_no_next_one() {
@@ -892,24 +766,6 @@ fn the_last_page_has_no_next_one() {
         ask.page = page;
         assert_eq!(ask.has_next(), expected, "{count} songs, page {page}");
     }
-}
-
-/// A typed search belongs to the typer, a spoken one to the channel.
-#[test]
-fn ownership_differs_between_a_typed_and_a_spoken_question() {
-    let guild = GuildId::new(3);
-    let asks = Asks::default();
-    let asker = UserId::new(42);
-    let other = UserId::new(43);
-    assert!(!asks_answers(&asks, guild, asker), "nothing to answer");
-
-    asks.replace(guild, ask_with(5, Owner::User(asker)));
-    assert!(asks_answers(&asks, guild, asker));
-    assert!(!asks_answers(&asks, guild, other), "someone else must not");
-
-    // The bot can't tell who spoke, so the channel's own check is the only one.
-    asks.replace(guild, ask_with(5, Owner::Voice));
-    assert!(asks_answers(&asks, guild, other));
 }
 
 /// An expired question's timer must not clear a newer one; replacing returns the old one.
@@ -932,11 +788,11 @@ fn an_expired_question_does_not_clear_a_newer_one() {
     );
 
     // The old timer fires; it must not clear the newer question.
-    assert!(!asks.clear_if(guild, ChannelId::new(1), MessageId::new(10)));
+    assert!(!asks.close(guild, MessageId::new(10)));
     assert!(asks.lock().get(&guild).is_some());
 
     // The newer timer fires; it clears the question.
-    assert!(asks.clear_if(guild, ChannelId::new(1), MessageId::new(11)));
+    assert!(asks.close(guild, MessageId::new(11)));
     assert!(asks.lock().get(&guild).is_none());
 }
 
@@ -983,4 +839,59 @@ async fn a_burst_of_messages_moves_the_dashboard_once() {
     assert_eq!(fired.load(std::sync::atomic::Ordering::SeqCst), 0);
     tokio::time::sleep(STICKY_QUIET * 2).await;
     assert_eq!(fired.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+fn player() -> Arc<Player> {
+    let catalog = Arc::new(resolve::Catalog::with_budget(Vec::new(), 10));
+    Arc::new(Player::new(Songbird::serenity(), catalog))
+}
+
+fn recalled(title: &str, said: &str) -> Queued {
+    Queued {
+        remembered: Some(said.to_string()),
+        ..queued(title)
+    }
+}
+
+/// Two quick skips forget a phrase, and the file on disk says so at once.
+#[test]
+fn quick_skips_of_a_recalled_song_reach_the_disk() {
+    let path = std::env::temp_dir().join(format!("shamash-skips-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let library = crate::library::Library::load(Some(&path));
+    let track = crate::library::Track {
+        artist: "Madvillain".to_string(),
+        title: "All Caps".to_string(),
+        duration_secs: None,
+        video_id: Some("only".to_string()),
+    };
+    library.remember(1, "all caps", &track, true);
+
+    let mut player = player();
+    Arc::get_mut(&mut player).unwrap().library = Some(Arc::new(library));
+    let queue = player.queues.get(GuildId::new(1));
+    for _ in 0..2 {
+        queue.push(recalled("All Caps", "all caps"));
+        queue.advance();
+        player.learn_from_skip(&queue.advance());
+    }
+
+    let reloaded = crate::library::Library::load(Some(&path));
+    let _ = std::fs::remove_file(&path);
+    assert!(reloaded.recall("all caps").is_none(), "forgotten for good");
+}
+
+/// What decides whether "x and y" is split into two songs.
+#[test]
+fn a_question_counts_as_the_whole_phrase_being_found() {
+    let lookup = |settled, song| Lookup {
+        settled,
+        song,
+        recalled: false,
+    };
+    use crate::album::Settle;
+    assert!(!lookup(Settle::Song, search::Resolved::Unknown).found());
+    // "Romeo and Juliet" is one title with many artists: a question, not two songs.
+    let several = search::Resolved::Ask(vec![catalog("Dire Straits", "Romeo and Juliet", None)]);
+    assert!(lookup(Settle::Song, several).found());
 }

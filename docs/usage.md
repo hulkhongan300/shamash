@@ -95,8 +95,9 @@ The wake word is `groovy` by default. Set `WAKE_WORDS` to change it.
 | `/lock` | Stops listening. The bot stays in the channel and keeps playing |
 | `/unlock` | Starts listening again |
 | `/stop` | Stops playback, clears the queue and leaves the voice channel |
+| `/version` | Shows the commit the running bot was built from |
 
-Every command needs you to be in the bot's voice channel.
+Every command but `/version` needs you to be in the bot's voice channel.
 
 ## `/play`
 
@@ -128,19 +129,21 @@ Iuly Neamtu — Dracula (Frappula) (2:17)
 
   ```
   Which one?
-  Searching the catalog for dracula.
-  Page 1 of 3.
-  1. Dracula        Tame Impala • 3:26
-  2. Borderline     Tame Impala • 3:42
+  Results for “dracula”
+
+  1. Dracula · Tame Impala • 3:26 • 217M plays
+  2. Borderline · Tame Impala • 3:42 • 1.1B plays
   ...
+
+  Page 1 of 3
   [1][2][3][4][5]
   [6][7][8][9]
   [Next page][None of these]
   ```
 
   Every page is a window onto one search, so turning the page never searches
-  again or reshuffles the list. That chooser is private to whoever typed the
-  command.
+  again or reshuffles the list. Everyone can see that chooser, but only
+  whoever typed the command can press it.
 
 If YouTube Music is slow or down, the suggestion box stays empty and pressing
 Enter still works.
@@ -175,7 +178,8 @@ progress bar (`▬▬▬▬🔘▬▬▬▬▬▬▬ 1:12 / 3:26`) and these but
 
 A song asked for while another is playing waits in the queue, which holds up to
 20 songs. Repeat is repeat *one*: it never stops the next queued song from
-playing.
+playing. Stop, pressed, typed or spoken, also drops the requests that are still
+waiting or loading, so nothing starts after it.
 
 Discord messages do not update by themselves, so while a song plays the bot
 edits the message every 15 seconds to move the bar along. Pausing freezes the

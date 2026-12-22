@@ -61,6 +61,24 @@ fn a_search_hit_becomes_a_candidate() {
 }
 
 #[test]
+fn a_videos_details_become_a_candidate() {
+    let details = |title: &str, length: &str| {
+        serde_json::from_value(serde_json::json!({
+            "videoId": "xnP7qKxwzjg", "title": title, "lengthSeconds": length,
+            "channelId": "UC", "author": "Tame Impala", "viewCount": "99473181",
+        }))
+        .unwrap()
+    };
+    let found = described(details("Dracula", "234")).unwrap();
+    assert_eq!(found.title(), "Dracula");
+    assert_eq!(found.channel(), "Tame Impala");
+    assert_eq!(found.duration, Some(234.0));
+    assert_eq!(found.url, "https://www.youtube.com/watch?v=xnP7qKxwzjg");
+    assert_eq!(described(details("Live now", "0")).unwrap().duration, None);
+    assert!(described(details("", "234")).is_none(), "nothing to show");
+}
+
+#[test]
 fn the_best_decodable_audio_is_picked() {
     let picked = pick(&[
         audio(r#"audio/mp4; codecs="mp4a.40.5""#, 999_000),
@@ -121,14 +139,28 @@ async fn a_live_search_returns_scorable_results() {
     );
 }
 
+/// Hits the real YouTube: a link gets its title, and a dead one gets nothing.
+#[tokio::test]
+#[ignore = "needs network"]
+async fn a_live_video_is_described() {
+    let found = describe("fFt0s7crDfo").await.unwrap();
+    println!("{found:?}");
+    assert!(found.duration.is_some() && found.channel.is_some());
+    assert!(describe("aaaaaaaaaaa").await.is_none());
+}
+
 /// Hits the real YouTube: the URL must pass the same probe playback uses, at once.
 #[tokio::test]
 #[ignore = "needs network"]
 async fn a_live_stream_serves_the_whole_file_at_once() {
-    let stream = streamable("fFt0s7crDfo").await.unwrap();
-    assert!(stream.length > 1_000_000, "{}", stream.length);
-    assert!(
-        crate::fetch::stream_usable(&stream, &crate::timing::Timing::default()).await,
-        "the fresh URL did not serve"
-    );
+    // One session in five is refused, so four in a row means the lookup broke.
+    for _ in 0..4 {
+        let stream = streamable("fFt0s7crDfo").await.unwrap();
+        assert!(stream.length > 1_000_000, "{}", stream.length);
+        if crate::fetch::stream_usable(&stream, &crate::timing::Timing::default()).await {
+            return;
+        }
+        renew_session().await;
+    }
+    panic!("no fresh URL served");
 }

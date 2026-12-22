@@ -13,6 +13,8 @@ services:
     image: ghcr.io/hulkhongan300/shamash:main
     build: .
     restart: unless-stopped
+    # Passes the stop signal on, and reaps what a killed yt-dlp leaves behind.
+    init: true
     env_file: .env
     volumes:
       # Models (~1 GB, downloaded on the first start), the song cache, and the

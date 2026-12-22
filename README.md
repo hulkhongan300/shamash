@@ -55,9 +55,9 @@ leaves the host.
 1. In the [Discord developer portal](https://discord.com/developers/applications),
    create an application and add a bot. Copy its token.
 2. Invite it with the `bot` and `applications.commands` scopes, and the
-   **Connect**, **Speak**, **View Channel** and **Send Messages** permissions.
-   No privileged intents are needed: the bot uses only `GUILDS` and
-   `GUILD_VOICE_STATES`.
+   **Connect**, **Speak**, **View Channel**, **Send Messages**, **Embed
+   Links** and **Read Message History** permissions. No privileged intents are
+   needed.
 3. In Discord, turn on Developer Mode. Then right-click the voice channel the
    bot should listen in, and the text channel it should write to, and choose
    **Copy Channel ID** for each.
@@ -86,6 +86,8 @@ The slash commands are registered with each server when the bot starts. If
 #### With Docker (recommended)
 
 Needs Docker with Compose v2.24 or newer.
+
+> **Warning:** the image needs a CPU with AVX2 (`grep avx2 /proc/cpuinfo` prints something) or the bot crashes; without it, run `docker compose build --build-arg TRANSCRIBE_CMAKE_ARGS=` first.
 
 | GPU | Command |
 | --- | --- |

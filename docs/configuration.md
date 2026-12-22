@@ -2,9 +2,11 @@
 
 # Configuration
 
-Settings come from the environment, or from the `.env` file next to the
-binary. Real environment variables win over the file. A malformed value stops
-the bot at startup instead of silently falling back to a default.
+Settings come from the environment, or from the `.env` file in the folder the
+bot is started from (or one above it). Real environment variables win over the
+file. A malformed number or true/false value stops the bot at startup instead
+of silently falling back to a default. Anything unknown in `AMBIGUOUS_POLICY`
+means `ask`.
 
 ## Settings
 
@@ -36,7 +38,7 @@ the bot at startup instead of silently falling back to a default.
 | Variable | Default | Description |
 | --- | --- | --- |
 | `RESOLVE_BUDGET_MS` | `2500` | How long the catalog lookup may take in total |
-| `AMBIGUOUS_POLICY` | `ask` | When several artists recorded the title asked for: `ask` offers the choices, `auto` plays the most-played one, `popular` plays one only if it is far more popular |
+| `AMBIGUOUS_POLICY` | `popular` | When several artists recorded the title asked for: `popular` plays the one with at least 3 times the plays of the others and offers the choices when none has, `ask` always offers the choices, `auto` always plays the most-played one |
 | `SEARCH_CANDIDATES` | `8` | How many YouTube results a request is scored against, 1 to 50 |
 | `MATCH_THRESHOLD` | `90` | The lowest score an upload may have and still play without asking |
 | `UNVERIFIED_CHOOSER` | `true` | When no catalog knows the song, offer the YouTube results as a choice. With `false`, the bot only plays the miss tone |

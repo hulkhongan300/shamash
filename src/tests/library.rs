@@ -104,6 +104,59 @@ fn a_different_song_is_not_replaced_by_a_remembered_one() {
     assert!(library.recall("hay").is_none());
 }
 
+/// A shared "by <artist>" must not make up for another title, nor a number in words for another number.
+#[test]
+fn a_shared_artist_does_not_hide_a_different_title() {
+    for (taught, said) in [
+        ("hurt by nine inch nails", "burn by nine inch nails"),
+        ("bad by michael jackson", "ben by michael jackson"),
+        ("creep by radiohead", "sleep by radiohead"),
+        (
+            "another brick in the wall part one by pink floyd",
+            "another brick in the wall part two by pink floyd",
+        ),
+    ] {
+        let library = Library::default();
+        library.remember(1, taught, &track("Someone", "Something"), true);
+        assert!(library.recall(said).is_none(), "{taught:?} -> {said:?}");
+    }
+}
+
+/// A remembered live recording answers only a request for it, and the studio one only a request without it.
+#[test]
+fn a_live_version_is_not_recalled_for_the_studio_one() {
+    let library = Library::default();
+    let live = track("Linkin Park", "Numb (Live in Texas)");
+    library.remember(1, "numb live by linkin park", &live, true);
+    assert_eq!(library.recall("numb live by linking park"), Some(live));
+    assert_eq!(library.recall("numb"), None);
+
+    let library = Library::default();
+    let studio = track(
+        "Israel",
+        "Somewhere Over the Rainbow What a Wonderful World",
+    );
+    let said = "somewhere over the rainbow what a wonderful world by israel";
+    library.remember(1, said, &studio, true);
+    let live = "somewhere over the rainbow what a wonderful world live by israel";
+    assert_eq!(library.recall(live), None);
+}
+
+/// Files written when only the first artist was kept name the same song as today's full credit.
+#[test]
+fn an_old_entry_with_one_artist_is_the_same_song_as_the_full_credit() {
+    let library = Library::default();
+    let old = track("Lady Gaga", "Shallow");
+    library.remember(1, "shallow by lady gaga", &old, true);
+    library.remember(
+        1,
+        "shallow from a star is born",
+        &track("Lady Gaga & Bradley Cooper", "Shallow"),
+        true,
+    );
+    assert_eq!(library.recall("shallow"), Some(old));
+}
+
 #[test]
 fn a_close_phrase_needs_to_be_clearly_the_closest() {
     let (_dir, library) = scratch("ambiguous");
@@ -144,8 +197,8 @@ fn quick_skips_reach_a_phrase_recalled_by_a_close_one() {
     let (_dir, library) = scratch("close-skips");
     let song = track("Madvillain", "All Caps");
     library.remember(1, "all caps by mf doom", &song, true);
-    assert!(!library.quick_skip("all caps by m f doom", &song));
-    assert!(library.quick_skip("all caps by mf dume", &song));
+    assert!(!library.quick_skip("all caps by m f doom", "played"));
+    assert!(library.quick_skip("all caps by mf dume", "played"));
     assert!(library.is_empty());
 }
 
@@ -233,12 +286,12 @@ fn two_quick_skips_forget_the_phrase() {
     library.remember(1, "stand by me", &song, false);
 
     assert!(
-        !library.quick_skip("stand by me", &song),
+        !library.quick_skip("stand by me", "played"),
         "one skip is the listener changing their mind"
     );
     assert_eq!(library.len(), 1, "still believed after one skip");
     assert!(
-        library.quick_skip("stand by me", &song),
+        library.quick_skip("stand by me", "played"),
         "twice is the bot having been taught wrong"
     );
     assert!(library.is_empty());
@@ -248,8 +301,14 @@ fn two_quick_skips_forget_the_phrase() {
 #[test]
 fn a_quick_skip_of_a_different_song_is_not_feedback() {
     let (_dir, library) = scratch("other-skip");
-    library.remember(1, "stand by me", &track("Oasis", "Stand By Me"), false);
-    assert!(!library.quick_skip("stand by me", &track("Oasis", "Wonderwall")));
+    let song = Track {
+        video_id: Some("standbyme".to_string()),
+        ..track("Oasis", "Stand By Me")
+    };
+    library.remember(1, "stand by me", &song, false);
+    for _ in 0..2 {
+        assert!(!library.quick_skip("stand by me", "wonderwall"));
+    }
     assert_eq!(library.len(), 1);
 }
 
@@ -370,24 +429,10 @@ fn the_file_is_capped_and_drops_the_least_recently_used() {
 }
 
 #[test]
-fn writes_are_debounced() {
-    let (dir, library) = scratch("debounced");
-    library.remember(1, "dracula", &track("Tame Impala", "Dracula"), false);
-    library.maybe_save();
-    assert!(!path_of(&dir).exists(), "the write is still pending");
-
-    library.save();
-    assert!(path_of(&dir).exists());
-    library.maybe_save();
-    assert!(Library::load(Some(&path_of(&dir))).len() == 1);
-}
-
-#[test]
 fn no_path_means_no_memory_and_no_panics() {
     let library = Library::load(None);
     library.remember(1, "dracula", &track("Tame Impala", "Dracula"), false);
     library.save();
-    library.maybe_save();
     assert!(library.recall("dracula").is_some());
 }
 
@@ -425,4 +470,14 @@ fn a_phrase_can_be_forgotten_by_hand() {
     );
     assert_eq!(library.recall("dracula"), None);
     assert_eq!(library.forget("dracula"), None, "nothing left to forget");
+}
+
+/// Wrong song is pressed on what was heard, which may only be close to what was taught.
+#[test]
+fn a_phrase_recalled_by_a_close_one_can_be_forgotten() {
+    let (_dir, library) = scratch("close-forget");
+    let song = track("Madvillain", "All Caps");
+    library.remember(1, "all caps by mf doom", &song, true);
+    assert_eq!(library.forget("all caps by mf dume"), Some(song));
+    assert!(library.is_empty());
 }

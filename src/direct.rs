@@ -2,13 +2,12 @@
 
 use crate::model;
 use crate::transcriber::Transcriber;
-use std::path::Path;
 use std::sync::Mutex;
 use transcribe_cpp::{Feature, Model, RunExtension, RunOptions, Session, WhisperRunOptions};
 
 /// Transcribes with a permanently loaded model.
 pub struct DirectTranscriber {
-    /// Mutex makes this `Sync` (required by `Box<dyn Transcriber>`); one run per model.
+    /// Mutex makes this `Sync` (required by `Arc<dyn Transcriber>`); one run per model.
     session: Mutex<Session>,
     /// `ASR_LANGUAGE` codes this model knows; Canary and Nemotron return empty text without one.
     languages: Vec<String>,
@@ -16,8 +15,6 @@ pub struct DirectTranscriber {
     detect: bool,
     /// Whisper decoding prompt; biases it to spell song and artist names as names.
     prompt: Option<String>,
-    /// Kept for the startup log line.
-    model_id: String,
 }
 
 impl DirectTranscriber {
@@ -81,21 +78,11 @@ impl DirectTranscriber {
             languages,
             detect,
             prompt,
-            model_id: model.to_string(),
         })
-    }
-
-    /// The model this transcriber was built from, for logging.
-    pub fn model_id(&self) -> &str {
-        &self.model_id
     }
 }
 
 impl Transcriber for DirectTranscriber {
-    fn sample_rate(&self) -> u32 {
-        16_000
-    }
-
     fn transcribe(&self, samples: &[f32]) -> anyhow::Result<String> {
         if samples.is_empty() {
             return Ok(String::new());
@@ -137,11 +124,6 @@ impl Transcriber for DirectTranscriber {
 
         Ok(transcript.text)
     }
-}
-
-/// True when `path` looks like something [`DirectTranscriber::new`] can open.
-pub fn model_exists(spec: &str) -> bool {
-    Path::new(spec).is_file() || model::resolve(spec).is_ok()
 }
 
 /// The comma-separated `ASR_LANGUAGE` codes this model knows, so an English-only wake model drops `pt`.

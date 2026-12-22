@@ -1,6 +1,7 @@
 use crate::config::Config;
 use crate::dashboard;
 use crate::fetch;
+use crate::matcher;
 use crate::parser::PlayRequest;
 use crate::queue::{Advanced, Queue, Queued, Queues, Source};
 use crate::resolve;
@@ -68,8 +69,34 @@ pub enum Outcome {
     Uploads(search::Choice),
     /// Nothing matched at all.
     Unknown,
-    /// Playback was stopped while this was still downloading.
+    /// Playback was stopped before this was queued.
     Cancelled,
+}
+
+/// A spoken request on its way to the queue.
+pub struct Spoken<'a> {
+    pub request: &'a PlayRequest,
+    /// Set when the words were already looked up, so that happens once.
+    pub lookup: Option<Lookup>,
+    /// From [`Player::ticket`] when it was heard; a Stop since then cancels it.
+    pub ticket: u64,
+}
+
+/// What a request's words named, before anything is downloaded.
+#[derive(Debug)]
+pub struct Lookup {
+    settled: crate::album::Settle,
+    song: search::Resolved,
+    /// The song came from the song memory.
+    recalled: bool,
+}
+
+impl Lookup {
+    /// Whether the words named something as a whole, even if only as a question.
+    pub fn found(&self) -> bool {
+        self.settled != crate::album::Settle::Song
+            || !matches!(self.song, search::Resolved::Unknown)
+    }
 }
 
 /// Why a request could not become a song; each gets a tone and a message.
@@ -150,68 +177,47 @@ pub struct Player {
     ducks: Ducks,
     /// What the bot remembers, or `None` without a place to store it.
     pub library: Option<Arc<crate::library::Library>>,
-    /// Queued songs waiting to be judged: kept, or skipped too fast to trust?
-    pending: PendingLearn,
-    /// When the song now playing started, per guild.
-    started_at: StartedAt,
-    /// Downloads the audio for a chosen video.
-    fetch: Arc<dyn AudioFetcher>,
     /// Cache of tracks offered in autocomplete choices.
     autocomplete_cache: AutocompleteCache,
 }
 
-/// Turns a search result into a queued song; a trait so tests control when the download happens.
-#[serenity::async_trait]
-pub trait AudioFetcher: Send + Sync {
-    /// Downloads `found`; `in_use` files must not be pruned, or songbird plays silence.
-    async fn fetch(
-        &self,
-        guild_id: GuildId,
-        found: &search::Candidate,
-        in_use: &[std::path::PathBuf],
-        timing: &Timing,
-    ) -> anyhow::Result<Queued>;
+/// Finds the audio for `found`; `in_use` files must not be pruned, or songbird plays silence.
+async fn fetch_song(
+    guild_id: GuildId,
+    found: &search::Candidate,
+    in_use: &[std::path::PathBuf],
+    origin: crate::queue::Origin,
+    timing: &Timing,
+) -> anyhow::Result<Queued> {
+    // No id means no cache or thumbnail, but the audio still plays.
+    let video_id = found.video_id().unwrap_or_default().to_string();
+    // Fetched before queueing, so a failure leaves the queue alone.
+    let source = fetch::fetch(
+        &video_id,
+        &found.url,
+        &fetch::cache_dir(guild_id.get()),
+        in_use,
+        timing,
+    )
+    .await
+    .with_context(|| format!("could not fetch '{}'", found.title()))?;
+
+    Ok(Queued {
+        source,
+        title: found.title().to_string(),
+        artist: found.channel().to_string(),
+        url: found.url.clone(),
+        video_id,
+        duration_secs: found.duration.filter(|d| *d > 0.0),
+        origin,
+        // Set by the caller when the song memory chose it.
+        remembered: None,
+    })
 }
 
-/// The real download, through yt-dlp.
-pub struct YtDlpFetch;
-
-#[serenity::async_trait]
-impl AudioFetcher for YtDlpFetch {
-    async fn fetch(
-        &self,
-        guild_id: GuildId,
-        found: &search::Candidate,
-        in_use: &[std::path::PathBuf],
-        timing: &Timing,
-    ) -> anyhow::Result<Queued> {
-        // No id means no cache or thumbnail, but the audio still plays.
-        let video_id = found.video_id().unwrap_or_default().to_string();
-        // Fetched before queueing, so a failure leaves the queue alone.
-        let source = fetch::fetch(
-            &video_id,
-            &found.url,
-            &fetch::cache_dir(guild_id.get()),
-            in_use,
-            timing,
-        )
-        .await
-        .with_context(|| format!("could not fetch '{}'", found.title()))?;
-
-        Ok(Queued {
-            source,
-            title: found.title().to_string(),
-            artist: found.channel().to_string(),
-            url: found.url.clone(),
-            video_id,
-            duration_secs: found.duration.filter(|d| *d > 0.0),
-            // Callers override this for non-spoken requests.
-            origin: crate::queue::Origin::Voice,
-            // Set by the caller when the song memory chose it.
-            remembered: None,
-        })
-    }
-}
+/// Why a pick was not queued.
+const QUEUE_FULL: &str = "the queue is full; skip or stop something first";
+const STOPPED: &str = "playback was stopped before it was queued";
 
 /// How long a miss notice stays up: long enough to read, short enough not to pile up.
 const NOTICE_TTL: Duration = Duration::from_secs(30);
@@ -238,11 +244,13 @@ enum Offer {
 struct Via<'a> {
     said: Option<&'a str>,
     origin: crate::queue::Origin,
+    /// From [`Player::ticket`] when it was asked for.
+    ticket: u64,
 }
 
 /// Who may answer: a typed search is the typer's, a spoken one the channel's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Owner {
+pub enum Owner {
     /// Whoever typed `/play`.
     User(UserId),
     /// Anyone in the voice channel, which the caller has already checked.
@@ -350,22 +358,16 @@ impl Asks {
         self.lock().insert(guild_id, ask)
     }
 
-    fn clear(&self, guild_id: GuildId) -> bool {
-        self.lock().remove(&guild_id).is_some()
-    }
-
-    /// Clears only if still the timer's message, so an old timer cannot clear a newer chooser.
-    fn clear_if(&self, guild_id: GuildId, channel_id: ChannelId, message_id: MessageId) -> bool {
+    /// Closes the question only if it was posted as `message`, so an old timer cannot close a newer one.
+    fn close(&self, guild_id: GuildId, message: MessageId) -> bool {
         let mut asks = self.lock();
-        if asks
+        let open = asks
             .get(&guild_id)
-            .is_some_and(|ask| ask.posted == Some((channel_id, message_id)))
-        {
+            .is_some_and(|ask| ask.posted.is_some_and(|(_, posted)| posted == message));
+        if open {
             asks.remove(&guild_id);
-            true
-        } else {
-            false
         }
+        open
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<GuildId, Ask>> {
@@ -471,7 +473,7 @@ struct Coordination {
     order: Busy,
     /// Held only while the queue changes, never across anything slow, so Skip and Stop stay live.
     busy: Busy,
-    /// Bumped by Stop, so a request still downloading knows it was cancelled.
+    /// Bumped by Stop, so a request still waiting or loading knows it was cancelled.
     generations: Generations,
 }
 
@@ -538,29 +540,6 @@ enum Commit {
     QueueFull,
 }
 
-/// One guild's cancellation counter.
-#[derive(Debug, Default)]
-struct Cancellation(std::sync::atomic::AtomicU64);
-
-impl Cancellation {
-    fn now(&self) -> u64 {
-        self.0.load(std::sync::atomic::Ordering::SeqCst)
-    }
-
-    fn cancel(&self) {
-        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    }
-}
-
-/// A queued song waiting to be judged: kept, or skipped too fast to trust.
-#[derive(Debug, Clone)]
-struct Pending {
-    /// What was asked for, as heard.
-    said: String,
-    /// What it turned out to mean.
-    track: crate::library::Track,
-}
-
 /// What a chooser pick is remembered as: the catalog song, else the upload, with the played video.
 fn picked_track(
     song: Option<&resolve::CatalogTrack>,
@@ -596,11 +575,15 @@ fn remembered_as(typed: &str) -> Option<String> {
     crate::parser::typed_request(typed).map(|request| request.query)
 }
 
+/// Whether two songs, as `(artist, title)`, are the same recording: a live version is not.
+fn same_recording(a: (&str, &str), b: (&str, &str)) -> bool {
+    matcher::same_song(a, b) && matcher::version(a.1) == matcher::version(b.1)
+}
+
 /// Moves `song` to the front of `tracks`, adding it if missing.
 fn put_first(tracks: &mut Vec<resolve::CatalogTrack>, song: resolve::CatalogTrack) {
     let same = |track: &resolve::CatalogTrack| {
-        crate::matcher::normalize(&track.artist) == crate::matcher::normalize(&song.artist)
-            && crate::matcher::normalize(&track.title) == crate::matcher::normalize(&song.title)
+        same_recording((&track.artist, &track.title), (&song.artist, &song.title))
     };
     let song = match tracks.iter().position(same) {
         // The remembered video wins: it is the one that was picked and played.
@@ -638,8 +621,7 @@ fn without_wrong(
         return tracks;
     };
     let is_wrong = |track: &resolve::CatalogTrack| {
-        crate::matcher::normalize(&track.artist) == crate::matcher::normalize(&wrong.artist)
-            && crate::matcher::normalize(&track.title) == crate::matcher::normalize(&wrong.title)
+        same_recording((&track.artist, &track.title), (&wrong.artist, &wrong.title))
     };
     if tracks.iter().all(is_wrong) {
         return tracks;
@@ -650,80 +632,34 @@ fn without_wrong(
         .collect()
 }
 
-/// Songs waiting to be judged, keyed by video URL since the audio file is not a stable name.
+/// A per-guild counter bumped by `stop`, so a request made before it drops its result.
 #[derive(Debug, Clone, Default)]
-struct PendingLearn(Arc<Mutex<HashMap<String, Pending>>>);
-
-impl PendingLearn {
-    fn set(&self, url: String, pending: Pending) {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(url, pending);
-    }
-
-    /// Takes a song's judgement, so it is made once however the song ended.
-    fn take(&self, url: &str) -> Option<Pending> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(url)
-    }
-}
-
-/// When the song playing now started, per guild.
-#[derive(Debug, Clone, Default)]
-struct StartedAt(Arc<Mutex<HashMap<GuildId, std::time::Instant>>>);
-
-impl StartedAt {
-    fn set(&self, guild_id: GuildId, at: std::time::Instant) {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(guild_id, at);
-    }
-
-    fn take(&self, guild_id: GuildId) -> Option<std::time::Instant> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&guild_id)
-    }
-}
-
-/// A per-guild counter bumped by `stop`, so a request still downloading drops its result.
-#[derive(Debug, Clone, Default)]
-struct Generations(Arc<Mutex<HashMap<GuildId, Arc<Cancellation>>>>);
+struct Generations(Arc<Mutex<HashMap<GuildId, u64>>>);
 
 impl Generations {
-    fn get(&self, guild_id: GuildId) -> Arc<Cancellation> {
-        let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        Arc::clone(all.entry(guild_id).or_default())
+    fn now(&self, guild_id: GuildId) -> u64 {
+        self.lock().get(&guild_id).copied().unwrap_or_default()
     }
 
-    /// Cancels everything in flight for this guild.
+    /// Cancels every request made so far for this guild.
     fn bump(&self, guild_id: GuildId) {
-        self.get(guild_id).cancel();
+        *self.lock().entry(guild_id).or_default() += 1;
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<GuildId, u64>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 impl Coordination {
-    /// Claims one request for `guild_id`; the number is read after locking, so a Stop while waiting counts.
-    async fn begin(&self, guild_id: GuildId) -> (OwnedMutexGuard<()>, u64) {
-        let order = self.order.get(guild_id);
-        let guard = order.lock_owned().await;
-        let started_at = self.generations.get(guild_id).now();
-        (guard, started_at)
+    /// Waits for this guild's turn to queue a song.
+    async fn begin(&self, guild_id: GuildId) -> OwnedMutexGuard<()> {
+        self.order.get(guild_id).lock_owned().await
     }
 
     /// The lock a playback control takes.
     fn busy(&self, guild_id: GuildId) -> Arc<AsyncMutex<()>> {
         self.busy.get(guild_id)
-    }
-
-    /// Cancels every request in flight for `guild_id`.
-    fn cancel(&self, guild_id: GuildId) {
-        self.generations.bump(guild_id);
     }
 
     /// Queues an already-downloaded song; the only place a request takes the playback lock.
@@ -732,14 +668,11 @@ impl Coordination {
         guild_id: GuildId,
         queue: &Queue,
         song: Queued,
-        started_at: u64,
+        ticket: u64,
         timing: &Timing,
     ) -> Commit {
         timing
-            .stage(
-                "commit",
-                self.commit_locked(guild_id, queue, song, started_at),
-            )
+            .stage("commit", self.commit_locked(guild_id, queue, song, ticket))
             .await
     }
 
@@ -749,11 +682,11 @@ impl Coordination {
         guild_id: GuildId,
         queue: &Queue,
         song: Queued,
-        started_at: u64,
+        ticket: u64,
     ) -> Commit {
         let busy = self.busy.get(guild_id);
         let _held = busy.lock().await;
-        if self.generations.get(guild_id).now() != started_at {
+        if self.generations.now(guild_id) != ticket {
             tracing::info!(
                 guild_id = %guild_id,
                 title = %song.title,
@@ -861,6 +794,9 @@ impl Dashboards {
     }
 }
 
+/// How long to wait for songbird to say how far a song has got.
+const TRACK_INFO_WAIT: Duration = Duration::from_millis(500);
+
 /// How often a playing dashboard redraws its bar; each redraw is a rate-limited edit.
 const REFRESH_EVERY: Duration = Duration::from_secs(15);
 
@@ -911,28 +847,7 @@ fn worth_refreshing(page: Page, has_bar: bool, paused: bool) -> bool {
     page == Page::NowPlaying && has_bar && !paused
 }
 
-/// What drawing a dashboard needs, owned so a refresh timer can outlive the caller.
-#[derive(Clone)]
-struct Board {
-    dashboards: Dashboards,
-    queues: Queues,
-    tracks: Tracks,
-    refreshes: Refreshes,
-    drawing: Busy,
-}
-
 impl Player {
-    /// The parts of the player drawing a dashboard needs.
-    fn board(&self) -> Board {
-        Board {
-            dashboards: self.dashboards.clone(),
-            queues: self.queues.clone(),
-            tracks: self.tracks.clone(),
-            refreshes: self.refreshes.clone(),
-            drawing: self.drawing.clone(),
-        }
-    }
-
     pub fn new(manager: Arc<Songbird>, catalog: Arc<resolve::Catalog>) -> Self {
         Self {
             manager,
@@ -947,9 +862,6 @@ impl Player {
             asks: Asks::default(),
             ducks: Ducks::default(),
             library: None,
-            pending: PendingLearn::default(),
-            started_at: StartedAt::default(),
-            fetch: Arc::new(YtDlpFetch),
             autocomplete_cache: AutocompleteCache::default(),
         }
     }
@@ -984,22 +896,45 @@ impl Player {
         Ok(())
     }
 
-    /// Whether the request names one song as a whole: a taught phrase or one confident match.
-    pub async fn is_one_song(
+    /// The number a request carries from the moment it is made, so a later Stop cancels it.
+    pub fn ticket(&self, guild_id: GuildId) -> u64 {
+        self.coordination.generations.now(guild_id)
+    }
+
+    /// Whether Stop was used since `ticket` was taken.
+    fn cancelled(&self, guild_id: GuildId, ticket: u64) -> bool {
+        self.ticket(guild_id) != ticket
+    }
+
+    /// Finds the song or album the words name; song and album are looked up together, so albums add no wait.
+    pub async fn look_up(
         &self,
         guild_id: GuildId,
         request: &PlayRequest,
+        rewrite: impl Future<Output = Option<String>> + Send,
         timing: &Timing,
-    ) -> bool {
+    ) -> Lookup {
         let library = self.library.as_deref();
-        library
-            .and_then(|library| search::remembered(library, &request.query))
-            .is_some()
-            || matches!(
-                search::resolve_request(request, &self.catalog, None, library, guild_id, timing)
-                    .await,
-                search::Resolved::Track { .. }
-            )
+        // A taught phrase plays what it was taught.
+        if let Some(song) = library.and_then(|library| search::remembered(library, &request.query))
+        {
+            return Lookup {
+                settled: crate::album::Settle::Song,
+                song,
+                recalled: true,
+            };
+        }
+        let album_query = crate::album::query(request);
+        let (song, albums) = tokio::join!(
+            search::resolve_request(request, &self.catalog, rewrite, library, guild_id, timing),
+            timing.stage("catalog.albums", self.catalog.albums(&album_query)),
+        );
+        let album = crate::album::find(&request.query, &albums, false);
+        Lookup {
+            settled: crate::album::settle(&request.query, &song, album),
+            song,
+            recalled: false,
+        }
     }
 
     /// Resolves the request against the catalog and queues it, or asks when nothing is convincing.
@@ -1008,32 +943,40 @@ impl Player {
         ctx: &SerenityContext,
         config: &Config,
         guild_id: GuildId,
-        request: &PlayRequest,
-        rewrite: Option<&str>,
+        spoken: Spoken<'_>,
+        rewrite: impl Future<Output = Option<String>> + Send,
         timing: &Timing,
     ) -> anyhow::Result<()> {
         self.manager
             .get(guild_id)
             .context("bot is not in a voice channel")?;
 
+        let Spoken {
+            request, ticket, ..
+        } = spoken;
         // "Play the album …" says what it wants, so only albums are searched.
         if let Some(named) = crate::parser::album_request(request) {
-            self.play_named_album(ctx, config, guild_id, &named, timing)
+            self.play_named_album(ctx, config, guild_id, &named, ticket, timing)
                 .await;
             return Ok(());
         }
 
-        let heard = request.query.clone();
-        match self
-            .resolve_and_queue(config, guild_id, request, rewrite, timing)
-            .await
-        {
+        let heard = &request.query;
+        let outcome = self
+            .resolve_and_queue(config, guild_id, spoken, rewrite, timing)
+            .await;
+        // Stop means "never mind", so no question and no failure notice either.
+        if self.cancelled(guild_id, ticket) {
+            tracing::info!(guild_id = %guild_id, heard = %heard, "stopped before this request was done");
+            return Ok(());
+        }
+        match outcome {
             Ok(Outcome::Asked { tracks, album }) => {
                 self.offer_songs(ctx, config, guild_id, request, &tracks, album)
                     .await
             }
             Ok(Outcome::Album(album)) => {
-                self.play_album(ctx, config, guild_id, &request.query, &album)
+                self.play_album(ctx, config, guild_id, heard, &album, ticket)
                     .await
             }
             // Nothing verified: offer unverified results only if the operator opted in.
@@ -1042,7 +985,7 @@ impl Player {
                     Problem::NoMatch,
                     anyhow::anyhow!("nothing in the catalog matched '{heard}'"),
                 );
-                self.report(ctx, config, guild_id, &heard, &failure).await;
+                self.report(ctx, config, guild_id, heard, &failure).await;
                 if config.unverified_chooser {
                     self.offer_unverified(ctx, config, guild_id, request, timing)
                         .await;
@@ -1054,17 +997,14 @@ impl Player {
                     .await
             }
             Ok(Outcome::Played { starting: true }) => {
-                let mut playback = Playback::hold(self.coordination.busy(guild_id)).await;
-                self.start_next(ctx, config, guild_id, timing, &mut playback)
-                    .await;
+                self.start_if_idle(ctx, config, guild_id, timing).await
             }
             Ok(Outcome::Played { starting: false }) => {
                 self.move_dashboard_down(ctx, config, guild_id).await
             }
-            // Redraw anyway: a cancelled request may have moved the queue.
-            Ok(_) => self.draw_dashboard(ctx, config, guild_id).await,
+            Ok(Outcome::Cancelled) => {}
             Err(failure) => {
-                self.report(ctx, config, guild_id, &heard, &failure).await;
+                self.report(ctx, config, guild_id, heard, &failure).await;
                 return Err(failure.error);
             }
         }
@@ -1167,6 +1107,7 @@ impl Player {
         config: &Config,
         guild_id: GuildId,
         request: &PlayRequest,
+        ticket: u64,
         timing: &Timing,
     ) {
         let heard = request.query.clone();
@@ -1176,9 +1117,13 @@ impl Player {
                 self.catalog.albums(&crate::album::query(request)),
             )
             .await;
+        if self.cancelled(guild_id, ticket) {
+            return;
+        }
         match crate::album::find(&heard, &albums, true) {
             crate::album::Found::One(album) => {
-                self.play_album(ctx, config, guild_id, &heard, &album).await
+                self.play_album(ctx, config, guild_id, &heard, &album, ticket)
+                    .await
             }
             crate::album::Found::Several(albums) => {
                 let offers = albums.into_iter().map(Offer::Album).collect();
@@ -1203,6 +1148,7 @@ impl Player {
         guild_id: GuildId,
         heard: &str,
         album: &resolve::CatalogAlbum,
+        ticket: u64,
     ) {
         tracing::info!(guild_id = %guild_id, heard = %heard, album = %album.label(), "playing an album");
         if self.queues.get(guild_id).is_full() {
@@ -1215,7 +1161,7 @@ impl Player {
             return;
         }
         match self
-            .play_playlist(ctx, config, guild_id, &album.url())
+            .play_playlist(ctx, config, guild_id, &album.url(), ticket)
             .await
         {
             Ok(mut queued) => {
@@ -1224,6 +1170,7 @@ impl Player {
                 self.post_notice(ctx, config, guild_id, dashboard::info(&queued.summary()))
                     .await;
             }
+            Err(_) if self.cancelled(guild_id, ticket) => {}
             Err(e) => {
                 let failure = Failure::new(Problem::FetchFailed, e);
                 self.report(ctx, config, guild_id, &album.label(), &failure)
@@ -1237,58 +1184,49 @@ impl Player {
         &self,
         config: &Config,
         guild_id: GuildId,
-        request: &PlayRequest,
-        rewrite: Option<&str>,
+        spoken: Spoken<'_>,
+        rewrite: impl Future<Output = Option<String>> + Send,
         timing: &Timing,
     ) -> Result<Outcome, Failure> {
+        let Spoken {
+            request,
+            lookup,
+            ticket,
+        } = spoken;
         let queue = self.queues.get(guild_id);
-        // Fail fast before downloading; `commit` checks again.
-        if queue.is_full() {
-            return Err(Failure::new(
+        let full = || {
+            Failure::new(
                 Problem::QueueFull,
                 anyhow::anyhow!("the queue is full, try again once a song finishes"),
-            ));
+            )
+        };
+        // Fail fast before downloading; `commit` checks again.
+        if queue.is_full() {
+            return Err(full());
         }
 
-        let (_serialised, started_at) = self.coordination.begin(guild_id).await;
+        let _serialised = self.coordination.begin(guild_id).await;
+        if self.cancelled(guild_id, ticket) {
+            return Ok(Outcome::Cancelled);
+        }
 
-        // A taught phrase plays what it was taught.
-        let remembered = self
-            .library
-            .as_deref()
-            .and_then(|library| search::remembered(library, &request.query));
-        let recalled = remembered.is_some();
-        let resolved = match remembered {
-            Some(resolved) => resolved,
-            None => {
-                // Song and album looked up together, so albums add no wait; see `crate::album`.
-                let album_query = crate::album::query(request);
-                let (resolved, albums) = tokio::join!(
-                    search::resolve_request(
-                        request,
-                        &self.catalog,
-                        rewrite,
-                        self.library.as_deref(),
-                        guild_id,
-                        timing,
-                    ),
-                    timing.stage("catalog.albums", self.catalog.albums(&album_query)),
-                );
-                let album = crate::album::find(&request.query, &albums, false);
-                match crate::album::settle(&request.query, &resolved, album) {
-                    crate::album::Settle::Song => resolved,
-                    crate::album::Settle::Album(album) => return Ok(Outcome::Album(album)),
-                    crate::album::Settle::Ask { album, songs } => {
-                        return Ok(Outcome::Asked {
-                            tracks: songs,
-                            album: Some(album),
-                        });
-                    }
-                }
-            }
+        let Lookup {
+            settled,
+            song: resolved,
+            recalled,
+        } = match lookup {
+            Some(lookup) => lookup,
+            None => self.look_up(guild_id, request, rewrite, timing).await,
         };
-        if matches!(resolved, search::Resolved::Unknown) {
-            return Ok(Outcome::Unknown);
+        match settled {
+            crate::album::Settle::Song => {}
+            crate::album::Settle::Album(album) => return Ok(Outcome::Album(album)),
+            crate::album::Settle::Ask { album, songs } => {
+                return Ok(Outcome::Asked {
+                    tracks: songs,
+                    album: Some(album),
+                });
+            }
         }
         if let search::Resolved::Ask(tracks) = resolved {
             return Ok(Outcome::Asked {
@@ -1328,60 +1266,25 @@ impl Player {
             return Ok(Outcome::Uploads(choice));
         }
 
-        let mut song = self
-            .fetch
-            .fetch(guild_id, &best.candidate, &queue.in_use(), timing)
-            .await
-            .map_err(|e| Failure::new(Problem::FetchFailed, e))?;
+        let mut song = fetch_song(
+            guild_id,
+            &best.candidate,
+            &queue.in_use(),
+            crate::queue::Origin::Voice,
+            timing,
+        )
+        .await
+        .map_err(|e| Failure::new(Problem::FetchFailed, e))?;
         song.remembered = recalled.then(|| request.query.clone());
 
-        // Recorded only after a successful fetch, for judging when the song stops.
-        self.pending.set(
-            best.candidate.url.clone(),
-            Pending {
-                said: request.query.clone(),
-                track: crate::library::Track {
-                    artist: track.artist.clone(),
-                    title: track.title.clone(),
-                    duration_secs: track.duration_secs,
-                    // The played upload, so the phrase can go straight to it next time.
-                    video_id: best.candidate.video_id().map(str::to_string),
-                },
-            },
-        );
-        let outcome = self
-            .outcome(guild_id, &queue, song, started_at, timing)
-            .await;
-        if matches!(outcome, Outcome::Cancelled) {
-            // Never queued, so drop it before it misjudges a later play of this video.
-            self.pending.take(&best.candidate.url);
-        }
-        Ok(outcome)
-    }
-
-    /// Adds a downloaded song and reports what became of it.
-    async fn outcome(
-        &self,
-        guild_id: GuildId,
-        queue: &Queue,
-        song: Queued,
-        started_at: u64,
-        timing: &Timing,
-    ) -> Outcome {
         match self
             .coordination
-            .commit(guild_id, queue, song, started_at, timing)
+            .commit(guild_id, &queue, song, ticket, timing)
             .await
         {
-            Commit::Played { starting } => Outcome::Played { starting },
-            Commit::Cancelled => Outcome::Cancelled,
-            Commit::QueueFull => {
-                tracing::warn!(
-                    guild_id = %guild_id,
-                    "the queue filled up while this was downloading"
-                );
-                Outcome::Cancelled
-            }
+            Commit::Played { starting } => Ok(Outcome::Played { starting }),
+            Commit::Cancelled => Ok(Outcome::Cancelled),
+            Commit::QueueFull => Err(full()),
         }
     }
 
@@ -1459,15 +1362,40 @@ impl Player {
     }
 
     /// Skips the song playing, starting the next one queued.
-    pub async fn skip(&self, ctx: &SerenityContext, config: &Config, guild_id: GuildId) {
-        let mut playback = Playback::hold(self.coordination.busy(guild_id)).await;
+    pub async fn skip(self: &Arc<Self>, ctx: &SerenityContext, config: &Config, guild_id: GuildId) {
+        let playback = Playback::hold(self.coordination.busy(guild_id)).await;
+        let advanced = self.queues.get(guild_id).advance();
+        self.learn_from_skip(&advanced);
         // Not part of a request, so nothing is timed.
-        self.start_next(ctx, config, guild_id, &Timing::default(), &mut playback)
-            .await;
+        self.start(
+            ctx,
+            config,
+            guild_id,
+            advanced,
+            &Timing::default(),
+            playback,
+        )
+        .await;
+    }
+
+    /// Starts the queue, unless a Skip got it going first.
+    async fn start_if_idle(
+        self: &Arc<Self>,
+        ctx: &SerenityContext,
+        config: &Config,
+        guild_id: GuildId,
+        timing: &Timing,
+    ) {
+        let playback = Playback::hold(self.coordination.busy(guild_id)).await;
+        let queue = self.queues.get(guild_id);
+        if queue.current().is_none() {
+            self.start(ctx, config, guild_id, queue.advance(), timing, playback)
+                .await;
+        }
     }
 
     /// Sets the asked-for pause state (not a toggle, so double presses are safe); `None` if idle.
-    pub async fn set_paused(&self, guild_id: GuildId, paused: bool) -> Option<bool> {
+    pub fn set_paused(&self, guild_id: GuildId, paused: bool) -> Option<bool> {
         let handle = self.tracks.get(guild_id)?;
         let queue = self.queues.get(guild_id);
         let result = if paused {
@@ -1483,34 +1411,32 @@ impl Player {
         Some(paused)
     }
 
-    /// Stops playback and clears the queue; cancels first, so an in-flight download drops itself.
-    pub async fn stop(&self, ctx: &SerenityContext, config: &Config, guild_id: GuildId) {
-        self.coordination.cancel(guild_id);
-        let lock = self.coordination.busy(guild_id);
-        let _guard = lock.lock().await;
-        if let Some(call) = self.manager.get(guild_id) {
-            let mut handler = call.lock().await;
-            handler.stop();
+    /// Stops playback and clears the queue; cancels first, so requests waiting or loading drop themselves.
+    pub async fn stop(self: &Arc<Self>, ctx: &SerenityContext, config: &Config, guild_id: GuildId) {
+        self.coordination.generations.bump(guild_id);
+        {
+            let _playback = Playback::hold(self.coordination.busy(guild_id)).await;
+            if let Some(call) = self.manager.get(guild_id) {
+                call.lock().await.stop();
+            }
+            self.tracks.take(guild_id);
+            self.queues.get(guild_id).clear();
         }
-        self.tracks.take(guild_id);
-        self.queues.get(guild_id).clear();
         self.draw_dashboard(ctx, config, guild_id).await;
     }
 
     /// Wrong song: forgets the phrase, skips, and asks again; false on a stale press.
     pub async fn wrong_song(
-        &self,
+        self: &Arc<Self>,
         ctx: &SerenityContext,
         config: &Config,
         guild_id: GuildId,
     ) -> bool {
         let (said, forgotten) = {
             // Under Skip's lock, so a song ending now cannot make this skip the next one.
-            let mut playback = Playback::hold(self.coordination.busy(guild_id)).await;
-            let Some(song) = self.queues.get(guild_id).current() else {
-                return false;
-            };
-            let Some(said) = song.remembered.clone() else {
+            let playback = Playback::hold(self.coordination.busy(guild_id)).await;
+            let queue = self.queues.get(guild_id);
+            let Some(said) = queue.current().and_then(|song| song.remembered) else {
                 return false;
             };
             let forgotten = self.library.as_deref().and_then(|library| {
@@ -1518,11 +1444,16 @@ impl Player {
                 library.save();
                 forgotten
             });
-            // Already judged by the listener; the skip must not count as quick too.
-            self.pending.take(&song.url);
             tracing::info!(guild_id = %guild_id, said = %said, "wrong song; asking again");
-            self.start_next(ctx, config, guild_id, &Timing::default(), &mut playback)
-                .await;
+            self.start(
+                ctx,
+                config,
+                guild_id,
+                queue.advance(),
+                &Timing::default(),
+                playback,
+            )
+            .await;
             (said, forgotten)
         };
         self.ask_again(ctx, config, guild_id, &said, forgotten.as_ref())
@@ -1568,33 +1499,37 @@ impl Player {
             .await;
     }
 
-    /// Stops the current song and plays the next one queued.
-    async fn start_next(
-        &self,
+    /// Plays what the queue moved on to and follows it to its end, reporting songs that could not start.
+    async fn start(
+        self: &Arc<Self>,
         ctx: &SerenityContext,
         config: &Config,
         guild_id: GuildId,
+        advanced: Advanced,
         timing: &Timing,
-        playback: &mut Playback,
+        mut playback: Playback,
     ) {
         let queue = self.queues.get(guild_id);
-        let advanced = queue.advance();
-        // Here rather than on a track event: covers skips and natural ends alike.
-        self.learn_from_stopped(guild_id, advanced.stopped.as_ref());
-        if advanced.current.is_some() {
-            self.started_at.set(guild_id, std::time::Instant::now());
-        }
-        let (handle, advanced, skipped) =
-            start_playable(&self.manager, guild_id, &queue, advanced, timing, playback).await;
+        let (handle, advanced, skipped) = start_playable(
+            &self.manager,
+            guild_id,
+            &queue,
+            advanced,
+            timing,
+            &mut playback,
+        )
+        .await;
         let started = handle.is_some();
         if let Some(handle) = handle {
             if self.ducks.is_ducked(guild_id) {
                 let _ = handle.set_volume(DUCK_VOLUME);
             }
-            self.tracks.set(guild_id, handle.clone());
-            self.follow_when_finished(ctx, config, guild_id, handle, advanced.generation);
+            self.follow_when_finished(ctx, config, guild_id, &handle, advanced.generation);
+            self.tracks.set(guild_id, handle);
         }
-        draw(&self.board(), ctx, config, guild_id, started).await;
+        // Discord can be slow, and Skip and Stop wait on this lock.
+        drop(playback);
+        self.draw(ctx, config, guild_id, started).await;
         for title in &skipped {
             let failure = Failure::new(
                 Problem::FetchFailed,
@@ -1604,22 +1539,17 @@ impl Player {
         }
     }
 
-    /// Lets a quickly stopped song count against its remembered phrase; only picks teach the memory.
-    fn learn_from_stopped(&self, guild_id: GuildId, stopped: Option<&Queued>) {
-        let (Some(stopped), Some(library)) = (stopped, self.library.as_deref()) else {
+    /// Lets a quick skip count against the phrase that recalled the song.
+    fn learn_from_skip(&self, skipped: &Advanced) {
+        let (Some(song), Some(library)) = (&skipped.stopped, self.library.as_deref()) else {
             return;
         };
-        let Some(pending) = self.pending.take(&stopped.url) else {
+        let Some(said) = &song.remembered else {
             return;
         };
-
-        let played_for = self
-            .started_at
-            .take(guild_id)
-            .map_or(Duration::ZERO, |since| since.elapsed());
-        if played_for < Duration::from_secs(crate::library::KEPT_SECS) {
-            library.quick_skip(&pending.said, &pending.track);
-            library.maybe_save();
+        if skipped.played_for < Duration::from_secs(crate::library::KEPT_SECS) {
+            library.quick_skip(said, &song.video_id);
+            library.save();
         }
     }
 
@@ -1649,64 +1579,38 @@ impl Player {
 
     /// Starts the next song when this one ends; the generation check makes a skip's ending a no-op.
     fn follow_when_finished(
-        &self,
+        self: &Arc<Self>,
         ctx: &SerenityContext,
         config: &Config,
         guild_id: GuildId,
-        handle: TrackHandle,
+        handle: &TrackHandle,
         generation: u64,
     ) {
         let (tx, mut finished) = mpsc::unbounded_channel();
         // Runs on a songbird thread, so it only wakes the task below.
         let _ = handle.add_event(Event::Track(TrackEvent::End), Ended(tx));
+        let _ = handle.add_event(Event::Track(TrackEvent::Error), Broke);
 
-        let this = Follower {
-            manager: Arc::clone(&self.manager),
-            queues: self.queues.clone(),
-            tracks: self.tracks.clone(),
-            board: self.board(),
-            coordination: self.coordination.clone(),
-            ctx: ctx.clone(),
-            config: config.clone(),
-            guild_id,
-        };
+        let (this, ctx, config) = (Arc::clone(self), ctx.clone(), config.clone());
         tokio::spawn(async move {
-            let mut generation = generation;
-            while finished.recv().await.is_some() {
-                // Same lock as the commands, so an ending and a skip don't interleave.
-                let mut playback = Playback::hold(this.coordination.busy(guild_id)).await;
-
-                // A skip may have advanced already; the check makes a stale ending harmless.
-                let Some(advanced) = this.queues.get(guild_id).advance_if_current(generation)
-                else {
-                    return;
-                };
-                let (handle, advanced, _skipped) = start_playable(
-                    &this.manager,
-                    guild_id,
-                    &this.queues.get(guild_id),
-                    advanced,
-                    &Timing::default(),
-                    &mut playback,
-                )
-                .await;
-                // Track the new generation, or the next song looks superseded and the queue stops.
-                generation = advanced.generation;
-
-                match handle {
-                    Some(handle) => {
-                        this.tracks.set(guild_id, handle.clone());
-                        // Watch the new song so the queue keeps moving.
-                        let (tx, rx) = mpsc::unbounded_channel();
-                        let _ = handle.add_event(Event::Track(TrackEvent::End), Ended(tx));
-                        finished = rx;
-                        // Redraw per advance, or the dashboard names a song that already ended.
-                        this.draw_dashboard(true).await;
-                    }
-                    None => break,
-                }
+            // `None`: the call was dropped with the song still in it.
+            if finished.recv().await.is_none() {
+                return;
             }
-            this.draw_dashboard(false).await;
+            // Same lock as the commands, so an ending and a skip don't interleave.
+            let playback = Playback::hold(this.coordination.busy(guild_id)).await;
+            let Some(advanced) = this.queues.get(guild_id).advance_if_current(generation) else {
+                return;
+            };
+            this.start(
+                &ctx,
+                &config,
+                guild_id,
+                advanced,
+                &Timing::default(),
+                playback,
+            )
+            .await;
         });
     }
 
@@ -1723,23 +1627,28 @@ impl Player {
     }
 
     /// Creates or updates the guild's dashboard; skipped silently without a channel.
-    pub async fn draw_dashboard(&self, ctx: &SerenityContext, config: &Config, guild_id: GuildId) {
-        draw(&self.board(), ctx, config, guild_id, false).await;
-    }
-
-    /// [`Self::draw_dashboard`], reposted at the bottom (same page) if newer messages buried it.
-    pub async fn move_dashboard_down(
-        &self,
+    pub async fn draw_dashboard(
+        self: &Arc<Self>,
         ctx: &SerenityContext,
         config: &Config,
         guild_id: GuildId,
     ) {
-        draw(&self.board(), ctx, config, guild_id, true).await;
+        self.draw(ctx, config, guild_id, false).await;
+    }
+
+    /// [`Self::draw_dashboard`], reposted at the bottom (same page) if newer messages buried it.
+    pub async fn move_dashboard_down(
+        self: &Arc<Self>,
+        ctx: &SerenityContext,
+        config: &Config,
+        guild_id: GuildId,
+    ) {
+        self.draw(ctx, config, guild_id, true).await;
     }
 
     /// Sticky mode: moves the dashboard back down once its channel has been quiet for [`STICKY_QUIET`].
     pub fn message_posted(
-        &self,
+        self: &Arc<Self>,
         ctx: &SerenityContext,
         config: &Config,
         guild_id: GuildId,
@@ -1748,15 +1657,15 @@ impl Player {
         if self.dashboards.channel(guild_id) != Some(channel) {
             return;
         }
-        let (board, ctx, config) = (self.board(), ctx.clone(), config.clone());
+        let (this, ctx, config) = (Arc::clone(self), ctx.clone(), config.clone());
         debounce(&self.stickies, guild_id, STICKY_QUIET, async move {
-            draw(&board, &ctx, &config, guild_id, true).await;
+            this.draw(&ctx, &config, guild_id, true).await;
         });
     }
 
     /// Removes or moves waiting song `id` (by id, so a stale pick touches nothing else) and redraws.
     pub async fn edit_queue(
-        &self,
+        self: &Arc<Self>,
         ctx: &SerenityContext,
         config: &Config,
         guild_id: GuildId,
@@ -1787,7 +1696,7 @@ impl Player {
 
     /// Toggles repeat-one and redraws; returns the new setting.
     pub async fn toggle_repeat(
-        &self,
+        self: &Arc<Self>,
         ctx: &SerenityContext,
         config: &Config,
         guild_id: GuildId,
@@ -1797,7 +1706,7 @@ impl Player {
         repeat
     }
 
-    /// Answers a `/play` search with the first page of catalog songs to choose from.
+    /// Answers a `/play` search with a chooser; returns how many songs it holds and where it is.
     pub async fn search_and_ask(
         &self,
         ctx: &SerenityContext,
@@ -1805,7 +1714,7 @@ impl Player {
         guild_id: GuildId,
         query: &str,
         asker: UserId,
-    ) -> anyhow::Result<usize> {
+    ) -> anyhow::Result<(usize, ChannelId)> {
         // Its own request with its own summary line.
         let timing = Timing::default();
         let searched = self
@@ -1823,7 +1732,7 @@ impl Player {
         query: &str,
         asker: UserId,
         timing: &Timing,
-    ) -> anyhow::Result<usize> {
+    ) -> anyhow::Result<(usize, ChannelId)> {
         let request = request_for(query);
         let mut tracks: Vec<resolve::CatalogTrack> = timing
             .stage(
@@ -1847,10 +1756,7 @@ impl Player {
         }
 
         let total = tracks.len();
-        if total == 0 {
-            self.asks.clear(guild_id);
-            anyhow::bail!("the catalog has nothing for \"{query}\"");
-        }
+        anyhow::ensure!(total > 0, "the catalog has nothing for \"{query}\"");
 
         let ask = Ask {
             offers: tracks
@@ -1866,9 +1772,9 @@ impl Player {
             owner: Owner::User(asker),
             posted: None,
         };
-        self.post_ask(ctx, config, guild_id, ask).await?;
+        let channel_id = self.post_ask(ctx, config, guild_id, ask).await?;
         tracing::info!(guild_id = %guild_id, query = %query, found = total, "asked the catalog");
-        Ok(total)
+        Ok((total, channel_id))
     }
 
     /// Posts a chooser, clears any previous question, and arms the expiry timer.
@@ -1878,7 +1784,7 @@ impl Player {
         config: &Config,
         guild_id: GuildId,
         mut ask: Ask,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<ChannelId> {
         let Some(channel_id) = resolve_alert_channel(ctx, config, guild_id) else {
             anyhow::bail!("no alert channel, so there was nowhere to post the search");
         };
@@ -1901,7 +1807,7 @@ impl Player {
             });
         }
         self.expire_ask(ctx, guild_id, channel_id, sent.id);
-        Ok(())
+        Ok(channel_id)
     }
 
     fn expire_ask(
@@ -1915,7 +1821,7 @@ impl Player {
         let http = ctx.http.clone();
         tokio::spawn(async move {
             tokio::time::sleep(ASK_TTL).await;
-            if !asks.clear_if(guild_id, channel_id, message_id) {
+            if !asks.close(guild_id, message_id) {
                 return;
             }
             if let Err(e) = http.delete_message(channel_id, message_id, None).await {
@@ -1936,7 +1842,7 @@ impl Player {
         message: MessageId,
     ) -> bool {
         // Bumped on a copy and stored only if the redraw landed, so racing presses stay consistent.
-        let Some(mut ask) = self.ask_for(guild_id, message) else {
+        let Some(mut ask) = self.asks.get(guild_id, message) else {
             return false;
         };
         if !ask.has_next() {
@@ -1960,19 +1866,19 @@ impl Player {
         message: MessageId,
         index: usize,
     ) -> anyhow::Result<()> {
+        let ticket = self.ticket(guild_id);
         let ask = self
-            .ask_for(guild_id, message)
+            .asks
+            .get(guild_id, message)
             .context("that search is no longer on offer; run /play again")?;
         let offer = ask
             .offers
             .get(index)
             .cloned()
             .with_context(|| "that song is not in the search")?;
-        if let Some((channel_id, message_id)) = ask.posted {
-            self.asks.clear_if(guild_id, channel_id, message_id);
-        }
+        self.asks.close(guild_id, message);
         if let Offer::Album(album) = &offer {
-            self.play_album(ctx, config, guild_id, &ask.query, album)
+            self.play_album(ctx, config, guild_id, &ask.query, album, ticket)
                 .await;
             return Ok(());
         }
@@ -1982,19 +1888,22 @@ impl Player {
             Owner::Voice => crate::queue::Origin::Voice,
             Owner::User(_) => crate::queue::Origin::Slash,
         };
-        self.play_offer(ctx, config, guild_id, offer, Via { said, origin })
-            .await
+        let via = Via {
+            said,
+            origin,
+            ticket,
+        };
+        // Pressing a button is a request of its own, with its own summary line.
+        let timing = Timing::default();
+        self.play_offer(ctx, config, guild_id, offer, via, &timing)
+            .await?;
+        timing.log("/play offer");
+        Ok(())
     }
 
-    /// Whether `message` is the guild's open question, not an older or expired one.
-    pub fn has_ask(&self, guild_id: GuildId, message: MessageId) -> bool {
-        self.ask_for(guild_id, message).is_some()
-    }
-
-    /// Whether the question came from speech (channel answers) rather than `/play` (typer answers).
-    pub fn ask_is_spoken(&self, guild_id: GuildId, message: MessageId) -> bool {
-        self.ask_for(guild_id, message)
-            .is_some_and(|ask| matches!(ask.owner, Owner::Voice))
+    /// Who may answer the question posted as `message`; `None` if it is no longer on offer.
+    pub fn ask_owner(&self, guild_id: GuildId, message: MessageId) -> Option<Owner> {
+        self.asks.get(guild_id, message).map(|ask| ask.owner)
     }
 
     /// Offers `offers` for a spoken request; same chooser as `/play`, owned by the channel.
@@ -2022,26 +1931,9 @@ impl Player {
         }
     }
 
-    /// Plays whatever an offered choice stands for, typed or spoken.
+    /// Plays whatever an offered choice stands for; returns its label and whether it starts now.
     async fn play_offer(
-        &self,
-        ctx: &SerenityContext,
-        config: &Config,
-        guild_id: GuildId,
-        offer: Offer,
-        via: Via<'_>,
-    ) -> anyhow::Result<()> {
-        // Pressing a button is a request of its own, with its own summary line.
-        let timing = Timing::default();
-        let _ = self
-            .play_offer_inner(ctx, config, guild_id, offer, via, &timing)
-            .await?;
-        timing.log("/play offer");
-        Ok(())
-    }
-
-    async fn play_offer_inner(
-        &self,
+        self: &Arc<Self>,
         ctx: &SerenityContext,
         config: &Config,
         guild_id: GuildId,
@@ -2049,6 +1941,11 @@ impl Player {
         via: Via<'_>,
         timing: &Timing,
     ) -> anyhow::Result<(String, bool)> {
+        self.manager
+            .get(guild_id)
+            .context("bot is not in a voice channel")?;
+        let queue = self.queues.get(guild_id);
+        anyhow::ensure!(!queue.is_full(), QUEUE_FULL);
         // The user already chose the song, so take its best upload even at a modest score.
         let (candidate, song_track) = match offer {
             Offer::Video(candidate) => (candidate, None),
@@ -2078,50 +1975,42 @@ impl Player {
             }
         };
 
-        // Outside the playback lock so Skip never freezes; ordered so only one starts playback.
-        let (_serialised, started_at) = self.coordination.begin(guild_id).await;
-        let mut song = self
-            .fetch
-            .fetch(
-                guild_id,
-                &candidate,
-                &self.queues.get(guild_id).in_use(),
-                timing,
-            )
+        // Outside the playback lock so Skip never freezes; in turn, so songs queue in the order asked.
+        let serialised = self.coordination.begin(guild_id).await;
+        let song = fetch_song(guild_id, &candidate, &queue.in_use(), via.origin, timing)
             .await
             .context("could not download that song")?;
-        song.origin = via.origin;
         if let Some(said) = via.said {
             self.remember_pick(guild_id, said, song_track.as_ref(), &candidate);
         }
         let label = format!("{} — {}", song.artist, song.title);
-        let outcome = self
-            .outcome(
-                guild_id,
-                &self.queues.get(guild_id),
-                song,
-                started_at,
-                timing,
-            )
+        let committed = self
+            .coordination
+            .commit(guild_id, &queue, song, via.ticket, timing)
             .await;
+        drop(serialised);
 
-        let starting = matches!(outcome, Outcome::Played { starting: true });
+        let starting = match committed {
+            Commit::Played { starting } => starting,
+            Commit::Cancelled => anyhow::bail!(STOPPED),
+            Commit::QueueFull => anyhow::bail!(QUEUE_FULL),
+        };
         if starting {
-            let mut playback = Playback::hold(self.coordination.busy(guild_id)).await;
-            self.start_next(ctx, config, guild_id, timing, &mut playback)
-                .await;
-        } else if matches!(outcome, Outcome::Played { .. }) {
+            self.start_if_idle(ctx, config, guild_id, timing).await;
+        } else if via.origin != crate::queue::Origin::Playlist {
+            // A playlist redraws once, when all of it is in: Discord limits edits.
             self.move_dashboard_down(ctx, config, guild_id).await;
-        } else {
-            self.draw_dashboard(ctx, config, guild_id).await;
         }
         Ok((label, starting))
     }
 
     /// Autocomplete candidates for a slash command query.
     pub async fn autocomplete(&self, query: &str) -> Vec<resolve::CatalogTrack> {
-        let request = request_for(query);
-        let target = resolve::Target::from_request(&request);
+        // One query, not one per reading: every keystroke spends the rate limit that requests share.
+        let target = resolve::Target {
+            readings: Vec::new(),
+            raw: query.to_string(),
+        };
         let hits = self.catalog.hits(&target).await;
         let mut tracks = Vec::new();
         let mut seen = std::collections::HashSet::new();
@@ -2145,6 +2034,7 @@ impl Player {
         config: &Config,
         guild_id: GuildId,
         url: &str,
+        ticket: u64,
     ) -> anyhow::Result<PlaylistQueued> {
         self.manager
             .get(guild_id)
@@ -2166,15 +2056,12 @@ impl Player {
             "the queue is full ({} songs); skip some or wait",
             crate::queue::MAX_QUEUE
         );
-        self.asks.clear(guild_id);
-        // Anything that bumps this, a Stop above all, ends the background queuing.
-        let generation = self.coordination.generations.get(guild_id).now();
-
         let mut tracks = playlist.tracks.into_iter().take(room);
         let mut unplayable = 0;
         let mut first = None;
         for track in tracks.by_ref() {
-            match self.play_track(ctx, config, guild_id, &track).await {
+            anyhow::ensure!(!self.cancelled(guild_id, ticket), STOPPED);
+            match self.play_track(ctx, config, guild_id, &track, ticket).await {
                 Ok(played) => {
                     first = Some(played);
                     break;
@@ -2194,8 +2081,8 @@ impl Player {
         let ctx = ctx.clone();
         let config = config.clone();
         tokio::spawn(async move {
-            this.queue_rest(&ctx, &config, guild_id, rest, generation)
-                .await;
+            this.queue_rest(&ctx, &config, guild_id, rest, ticket).await;
+            this.move_dashboard_down(&ctx, &config, guild_id).await;
         });
 
         Ok(PlaylistQueued {
@@ -2210,17 +2097,17 @@ impl Player {
 
     /// Queues the tracks after the first, one at a time and in order.
     async fn queue_rest(
-        &self,
+        self: &Arc<Self>,
         ctx: &SerenityContext,
         config: &Config,
         guild_id: GuildId,
         rest: Vec<crate::playlist::Track>,
-        generation: u64,
+        ticket: u64,
     ) {
         let total = rest.len();
         let mut added = 0;
         for track in rest {
-            if self.coordination.generations.get(guild_id).now() != generation {
+            if self.cancelled(guild_id, ticket) {
                 tracing::info!(guild_id = %guild_id, added, total, "playback was stopped; the rest of the playlist is dropped");
                 return;
             }
@@ -2232,7 +2119,7 @@ impl Player {
                 tracing::info!(guild_id = %guild_id, added, total, "the queue filled up; the rest of the playlist is dropped");
                 return;
             }
-            match self.play_track(ctx, config, guild_id, &track).await {
+            match self.play_track(ctx, config, guild_id, &track, ticket).await {
                 Ok(_) => added += 1,
                 Err(e) => {
                     tracing::warn!(guild_id = %guild_id, track = %track.title, error = %format!("{e:#}"), "a playlist track could not be played; going on to the next")
@@ -2244,11 +2131,12 @@ impl Player {
 
     /// Downloads one playlist track and queues it; the track is the song, so nothing is searched.
     async fn play_track(
-        &self,
+        self: &Arc<Self>,
         ctx: &SerenityContext,
         config: &Config,
         guild_id: GuildId,
         track: &crate::playlist::Track,
+        ticket: u64,
     ) -> anyhow::Result<(String, bool)> {
         let candidate = search::Candidate {
             title: Some(track.title.clone()),
@@ -2260,7 +2148,7 @@ impl Player {
         };
         let timing = Timing::default();
         let played = self
-            .play_offer_inner(
+            .play_offer(
                 ctx,
                 config,
                 guild_id,
@@ -2268,6 +2156,7 @@ impl Player {
                 Via {
                     said: None,
                     origin: crate::queue::Origin::Playlist,
+                    ticket,
                 },
                 &timing,
             )
@@ -2278,26 +2167,21 @@ impl Player {
 
     /// Plays or queues a specific YouTube track chosen via autocomplete or direct URL.
     pub async fn play_direct(
-        &self,
+        self: &Arc<Self>,
         ctx: &SerenityContext,
         config: &Config,
         guild_id: GuildId,
         query: &str,
         video_id: &str,
     ) -> anyhow::Result<(String, bool)> {
-        self.manager
-            .get(guild_id)
-            .context("bot is not in a voice channel")?;
-
-        self.asks.clear(guild_id);
-
+        let ticket = self.ticket(guild_id);
         let offer = if let Some(track) = self.autocomplete_cache.get(video_id) {
             Offer::Song {
                 track,
                 requested: query.to_string(),
             }
         } else {
-            let candidate = search::Candidate {
+            let nameless = || search::Candidate {
                 title: None,
                 url: format!("https://www.youtube.com/watch?v={video_id}"),
                 view_count: None,
@@ -2305,12 +2189,13 @@ impl Player {
                 channel: None,
                 id: Some(video_id.to_string()),
             };
-            Offer::Video(candidate)
+            let described = crate::youtube::describe(video_id).await;
+            Offer::Video(described.unwrap_or_else(nameless))
         };
 
         let timing = Timing::default();
         let res = self
-            .play_offer_inner(
+            .play_offer(
                 ctx,
                 config,
                 guild_id,
@@ -2318,6 +2203,7 @@ impl Player {
                 Via {
                     said: None,
                     origin: crate::queue::Origin::Slash,
+                    ticket,
                 },
                 &timing,
             )
@@ -2326,27 +2212,9 @@ impl Player {
         res
     }
 
-    /// Throws a `/play` search away, for "None of these".
-    pub fn dismiss_ask(&self, guild_id: GuildId, message: MessageId) -> bool {
-        self.ask_for(guild_id, message)
-            .and_then(|ask| ask.posted)
-            .is_some_and(|(channel_id, message_id)| {
-                self.asks.clear_if(guild_id, channel_id, message_id)
-            })
-    }
-
-    /// Whether `user` may answer; a spoken question is the channel's, checked by the caller.
-    pub fn ask_belongs_to(&self, guild_id: GuildId, message: MessageId, user: UserId) -> bool {
-        match self.ask_for(guild_id, message).map(|ask| ask.owner) {
-            Some(Owner::User(asker)) => asker == user,
-            Some(Owner::Voice) => true,
-            None => false,
-        }
-    }
-
-    /// The guild's open search if `message` is it, so a press on an older chooser can't answer the newer one.
-    fn ask_for(&self, guild_id: GuildId, message: MessageId) -> Option<Ask> {
-        self.asks.get(guild_id, message)
+    /// Throws a search away, for "None of these".
+    pub fn dismiss_ask(&self, guild_id: GuildId, message: MessageId) {
+        self.asks.close(guild_id, message);
     }
 
     /// Edits the search's message in place to show `ask`'s page.
@@ -2365,31 +2233,111 @@ impl Player {
             }
         }
     }
-}
 
-/// What a songbird ending needs, owned so the callback can outlive its caller.
-struct Follower {
-    manager: Arc<Songbird>,
-    queues: Queues,
-    tracks: Tracks,
-    board: Board,
-    coordination: Coordination,
-    ctx: SerenityContext,
-    config: Config,
-    guild_id: GuildId,
-}
+    /// Draws the dashboard and keeps its progress bar moving; `to_bottom` reposts it if buried.
+    async fn draw(
+        self: &Arc<Self>,
+        ctx: &SerenityContext,
+        config: &Config,
+        guild_id: GuildId,
+        to_bottom: bool,
+    ) {
+        // Unordered, a slow now-playing draw could finish before an earlier queue one and be overwritten.
+        let lock = self.drawing.get(guild_id);
+        let _drawing = lock.lock().await;
+        self.refreshes.stop(guild_id);
+        if !self.paint(ctx, config, guild_id, to_bottom).await {
+            return;
+        }
+        let (this, ctx, config) = (Arc::clone(self), ctx.clone(), config.clone());
+        let timer = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(REFRESH_EVERY).await;
+                let lock = this.drawing.get(guild_id);
+                let _drawing = lock.lock().await;
+                if !this.paint(&ctx, &config, guild_id, false).await {
+                    break;
+                }
+            }
+        });
+        self.refreshes.set(guild_id, timer.abort_handle());
+    }
 
-impl Follower {
-    /// Draws or updates this guild's dashboard.
-    async fn draw_dashboard(&self, to_bottom: bool) {
-        draw(
-            &self.board,
-            &self.ctx,
-            &self.config,
-            self.guild_id,
-            to_bottom,
-        )
-        .await;
+    /// Draws the dashboard once and returns whether its bar is worth refreshing; only `to_bottom` reposts, as a repost pings.
+    async fn paint(
+        &self,
+        ctx: &SerenityContext,
+        config: &Config,
+        guild_id: GuildId,
+        to_bottom: bool,
+    ) -> bool {
+        let Some(channel) = resolve_alert_channel(ctx, config, guild_id) else {
+            return false;
+        };
+        let dashboards = &self.dashboards;
+        let page = dashboards.page(guild_id);
+        let queue = self.queues.get(guild_id);
+        let current = queue.current();
+        let paused = queue.is_paused();
+        // From songbird, whose clock stops while paused.
+        let position = match (&current, self.tracks.get(guild_id)) {
+            (Some(song), Some(track))
+                if page == Page::NowPlaying && song.duration_secs.is_some() =>
+            {
+                // A dropped call never answers, and the drawing lock is held here.
+                tokio::time::timeout(TRACK_INFO_WAIT, track.get_info())
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .map(|state| state.position.as_secs_f64())
+            }
+            _ => None,
+        };
+        let view = match page {
+            Page::Queue { selected } => dashboard::queue_view(&queue.waiting(), selected),
+            Page::NowPlaying => match &current {
+                Some(song) => dashboard::dashboard(
+                    song,
+                    position,
+                    paused,
+                    &queue.pending_songs(),
+                    queue.is_repeat(),
+                ),
+                None => dashboard::idle_dashboard(&config.wake_words),
+            },
+        };
+
+        match dashboards.get(guild_id) {
+            Some(message_id) if to_bottom && is_buried(ctx, channel, message_id).await => {
+                if !repost(ctx, dashboards, guild_id, channel, message_id, view).await {
+                    return false;
+                }
+            }
+            // The page stays the registry's: writing back the one read before this await would undo a press.
+            Some(message_id) => match channel
+                .edit_message(&ctx.http, message_id, view.clone().into_edit())
+                .await
+            {
+                Ok(_) => {}
+                Err(e) => {
+                    // Message deleted or access lost: post a new one and delete the old.
+                    tracing::warn!(guild_id = %guild_id, error = %format!("{e:#}"), "failed to update the dashboard");
+                    if !repost(ctx, dashboards, guild_id, channel, message_id, view).await {
+                        // So the next update posts a new one.
+                        dashboards.forget(guild_id);
+                        return false;
+                    }
+                }
+            },
+            None => match channel.send_message(&ctx.http, view.into_message()).await {
+                Ok(sent) => dashboards.adopt(guild_id, channel, sent.id, None),
+                Err(e) => {
+                    tracing::warn!(guild_id = %guild_id, error = %format!("{e:#}"), "failed to post the dashboard");
+                    return false;
+                }
+            },
+        }
+        worth_refreshing(page, position.is_some(), paused)
     }
 }
 
@@ -2400,6 +2348,21 @@ struct Ended(mpsc::UnboundedSender<()>);
 impl EventHandler for Ended {
     async fn act(&self, _ctx: &EventContext<'_>) -> Option<Event> {
         let _ = self.0.send(());
+        None
+    }
+}
+
+/// Logs a song that broke while loading or playing; its ending still moves the queue on.
+struct Broke;
+
+#[async_trait]
+impl EventHandler for Broke {
+    async fn act(&self, ctx: &EventContext<'_>) -> Option<Event> {
+        if let EventContext::Track(tracks) = ctx {
+            for (state, _) in *tracks {
+                tracing::warn!(error = ?state.playing, position = ?state.position, "the song broke off");
+            }
+        }
         None
     }
 }
@@ -2542,109 +2505,6 @@ impl EventHandler for FirstAudio {
     }
 }
 
-/// Draws the dashboard and keeps its progress bar moving; `to_bottom` reposts it if buried.
-async fn draw(
-    board: &Board,
-    ctx: &SerenityContext,
-    config: &Config,
-    guild_id: GuildId,
-    to_bottom: bool,
-) {
-    // Unordered, a slow now-playing draw could finish before an earlier queue one and be overwritten.
-    let lock = board.drawing.get(guild_id);
-    let _drawing = lock.lock().await;
-    board.refreshes.stop(guild_id);
-    if !paint(board, ctx, config, guild_id, to_bottom).await {
-        return;
-    }
-    let (timer_board, ctx, config) = (board.clone(), ctx.clone(), config.clone());
-    let timer = tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(REFRESH_EVERY).await;
-            let lock = timer_board.drawing.get(guild_id);
-            let _drawing = lock.lock().await;
-            if !paint(&timer_board, &ctx, &config, guild_id, false).await {
-                break;
-            }
-        }
-    });
-    board.refreshes.set(guild_id, timer.abort_handle());
-}
-
-/// Draws the dashboard once and returns whether its bar is worth refreshing; only `to_bottom` reposts, as a repost pings.
-async fn paint(
-    board: &Board,
-    ctx: &SerenityContext,
-    config: &Config,
-    guild_id: GuildId,
-    to_bottom: bool,
-) -> bool {
-    let Some(channel) = resolve_alert_channel(ctx, config, guild_id) else {
-        return false;
-    };
-    let dashboards = &board.dashboards;
-    let page = dashboards.page(guild_id);
-    let queue = board.queues.get(guild_id);
-    let current = queue.current();
-    let paused = queue.is_paused();
-    // From songbird, whose clock stops while paused.
-    let position = match (&current, board.tracks.get(guild_id)) {
-        (Some(song), Some(track)) if page == Page::NowPlaying && song.duration_secs.is_some() => {
-            track
-                .get_info()
-                .await
-                .ok()
-                .map(|state| state.position.as_secs_f64())
-        }
-        _ => None,
-    };
-    let view = match page {
-        Page::Queue { selected } => dashboard::queue_view(&queue.waiting(), selected),
-        Page::NowPlaying => match &current {
-            Some(song) => dashboard::dashboard(
-                song,
-                position,
-                paused,
-                &queue.pending_songs(),
-                queue.is_repeat(),
-            ),
-            None => dashboard::idle_dashboard(&config.wake_words),
-        },
-    };
-
-    match dashboards.get(guild_id) {
-        Some(message_id) if to_bottom && is_buried(ctx, channel, message_id).await => {
-            if !repost(ctx, dashboards, guild_id, channel, message_id, view).await {
-                return false;
-            }
-        }
-        // The page stays the registry's: writing back the one read before this await would undo a press.
-        Some(message_id) => match channel
-            .edit_message(&ctx.http, message_id, view.clone().into_edit())
-            .await
-        {
-            Ok(_) => {}
-            Err(e) => {
-                // Message deleted or access lost: post a new one and delete the old.
-                tracing::warn!(guild_id = %guild_id, error = %format!("{e:#}"), "failed to update the dashboard");
-                if !repost(ctx, dashboards, guild_id, channel, message_id, view).await {
-                    // So the next update posts a new one.
-                    dashboards.forget(guild_id);
-                    return false;
-                }
-            }
-        },
-        None => match channel.send_message(&ctx.http, view.into_message()).await {
-            Ok(sent) => dashboards.adopt(guild_id, channel, sent.id, None),
-            Err(e) => {
-                tracing::warn!(guild_id = %guild_id, error = %format!("{e:#}"), "failed to post the dashboard");
-                return false;
-            }
-        },
-    }
-    worth_refreshing(page, position.is_some(), paused)
-}
-
 /// Whether anything was posted after the dashboard; says no on error, so a missing permission just edits.
 async fn is_buried(ctx: &SerenityContext, channel: ChannelId, message_id: MessageId) -> bool {
     channel
@@ -2727,7 +2587,8 @@ fn resolve_alert_channel(
         guild
             .channels
             .values()
-            .find(|channel| channel.kind == ChannelType::Text)
+            .filter(|channel| channel.kind == ChannelType::Text)
+            .min_by_key(|channel| (channel.position, channel.id))
             .map(|channel| channel.id)
     })
 }

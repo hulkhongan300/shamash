@@ -3,10 +3,11 @@
 Runs the published image on a Linux machine with Docker and keeps it current:
 every merge to `main` builds `ghcr.io/hulkhongan300/shamash:main` on GitHub,
 and this machine pulls it within about five minutes and restarts the bot.
-Nothing on the machine has to be reachable from outside.
+Nothing on the machine has to be reachable from outside. Its CPU needs AVX2:
+`grep avx2 /proc/cpuinfo` must print something.
 
 ```
-change ──► pull request ──► checks + image build on GitHub
+change ──► pull request ──► checks on GitHub
                                    │
                          review, press Merge
                                    │
@@ -45,4 +46,5 @@ Without a GPU, delete the two `devices` lines from `/opt/shamash/compose.yaml`.
 
 The models, song cache and data live in the `shamash-data` volume, so an update
 never downloads the models again. The previous image is removed once the new
-one is running.
+one is running. The `compose.yaml` in the root of the repo uses a volume of its
+own, so moving here from it starts with an empty song memory.

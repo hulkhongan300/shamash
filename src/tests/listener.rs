@@ -29,6 +29,14 @@ fn a_lost_packet_is_silence_not_nothing() {
     assert!(tick.iter().all(|(_, a)| a.len() == FRAME_SAMPLES));
 }
 
+/// Songbird fills in 120 ms for a lost packet, which would stretch the word it falls in.
+#[test]
+fn a_concealed_packet_lasts_one_tick() {
+    let concealed = [1i16; 6 * FRAME_SAMPLES];
+    assert_eq!(packet_audio(&concealed, true).len(), FRAME_SAMPLES);
+    assert_eq!(packet_audio(&concealed, false).len(), concealed.len());
+}
+
 #[test]
 fn full_scale_converts_to_full_scale() {
     assert_eq!(to_f32(&[i16::MIN])[0], -1.0);

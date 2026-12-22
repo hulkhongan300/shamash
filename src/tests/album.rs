@@ -208,7 +208,7 @@ async fn live_requests_settle_the_way_they_should() {
             crate::search::resolve_request(
                 &request,
                 &catalog,
-                None,
+                std::future::ready(None),
                 None,
                 serenity::model::id::GuildId::new(1),
                 &timing,
@@ -235,83 +235,6 @@ async fn live_requests_settle_the_way_they_should() {
         ),
         "{albums:?}"
     );
-}
-
-#[cfg(test)]
-mod probe {
-    #[tokio::test]
-    #[ignore]
-    async fn probe() {
-        use crate::resolve::{Catalog, YtMusic};
-        let catalog = Catalog::with_budget(vec![Box::new(YtMusic::new().unwrap())], 2_500);
-        for said in [
-            "skin by xxxtentacion",
-            "skins from xxxtentacion",
-            "skins by xxx tentacion",
-            "skins by x x x tentacion",
-            "the album skins from xxxtentacion",
-            "skins by xxxtentacion.",
-            "skins by triple x tentacion",
-            "album skins xxxtentacion",
-            "skins xxxtentacion",
-            "the album skin by xxxtentacion",
-        ] {
-            let request = crate::parser::typed_request(said).unwrap();
-            let named = crate::parser::album_request(&request);
-            let r = named.as_ref().unwrap_or(&request);
-            let q = crate::album::query(r);
-            let albums = catalog.albums(&q).await;
-            let timing = crate::timing::Timing::default();
-            let songs = crate::search::resolve_request(
-                r,
-                &catalog,
-                None,
-                None,
-                serenity::model::id::GuildId::new(1),
-                &timing,
-            )
-            .await;
-            println!(
-                "\n== {said} | named={} query={:?} heard={:?}",
-                named.is_some(),
-                q,
-                r.query
-            );
-            for a in albums.iter().take(3) {
-                println!(
-                    "   album {:?} {:?} {:?} score={:?}",
-                    a.artist,
-                    a.title,
-                    a.kind,
-                    crate::matcher::score(&r.query, &a.artist, &a.title)
-                );
-            }
-            println!(
-                "   find(false)={:?}\n   find(true)={:?}",
-                crate::album::find(&r.query, &albums, false),
-                crate::album::find(&r.query, &albums, true)
-            );
-            println!("   songs={songs:?}");
-        }
-    }
-}
-#[cfg(test)]
-mod probe2 {
-    #[tokio::test]
-    #[ignore]
-    async fn probe2() {
-        for id in [
-            "OLAK5uy_nPrb35riVC9upmdqXgRnFo41u6drBs8Ak",
-            "OLAK5uy_kW9hN-oBmekJ06jhhfStpwRd5pcRKIztY",
-        ] {
-            let r = crate::playlist::list(&format!("https://music.youtube.com/playlist?list={id}"))
-                .await;
-            match r {
-                Ok(p) => println!("{id}: {} tracks={}", p.title, p.tracks.len()),
-                Err(e) => println!("{id}: ERR {e:#}"),
-            }
-        }
-    }
 }
 
 #[test]

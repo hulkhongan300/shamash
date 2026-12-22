@@ -8,6 +8,7 @@ use anyhow::Context;
 use serde::Deserialize;
 #[cfg(test)]
 use serenity::model::id::GuildId;
+use std::cmp::Reverse;
 use tokio::process::Command;
 
 /// Shorter than this and it is a clip or sound effect, not a song.
@@ -337,8 +338,6 @@ pub struct Choice {
     pub confident: bool,
     /// The threshold that was applied, for logging.
     pub threshold: f64,
-    /// The catalog match the query was built from, so the caller can say what it thinks was asked for.
-    pub resolved: Option<resolve::CatalogTrack>,
     /// What the request was understood as.
     pub requested: String,
 }
@@ -444,8 +443,6 @@ pub fn pick(candidates: &[Candidate], target: &Target, threshold: f64) -> Choice
         ranked,
         confident,
         threshold,
-        // Filled in by [`find_video`], which knows the catalog match.
-        resolved: None,
         requested: target.requested.clone(),
     }
 }
@@ -530,22 +527,6 @@ pub enum Resolved {
     Unknown,
 }
 
-impl From<matcher::Verdict<'_, resolve::Hit>> for Resolved {
-    /// A verdict with no popularity policy, for the guild's own history.
-    fn from(verdict: matcher::Verdict<'_, resolve::Hit>) -> Self {
-        match verdict {
-            matcher::Verdict::NoMatch => Self::Unknown,
-            matcher::Verdict::Confident(hit) => Self::Track {
-                track: hit.to_track(),
-                durations: hit.durations.clone(),
-            },
-            matcher::Verdict::Ambiguous(options) => {
-                Self::Ask(options.iter().map(|hit| hit.to_track()).collect())
-            }
-        }
-    }
-}
-
 impl Resolved {
     /// The one song, when there is one.
     pub fn as_track(&self) -> Option<&CatalogTrack> {
@@ -556,50 +537,44 @@ impl Resolved {
     }
 }
 
-/// The most-played option sharing the winner's title; popularity breaks ties, never picks another song.
-fn most_played_same_title<'a>(options: &[&'a resolve::Hit]) -> Option<&'a resolve::Hit> {
-    let top = *options.first()?;
-    let title = matcher::normalize(&top.title);
-    let mut best = top;
-    for hit in options
-        .iter()
-        .copied()
-        .filter(|hit| matcher::normalize(&hit.title) == title)
-    {
-        if hit.popularity.unwrap_or(0) > best.popularity.unwrap_or(0) {
-            best = hit;
-        }
-    }
-    Some(best)
-}
-
-/// Whether `winner` is at least 3x as popular as any other artist's rival (`AMBIGUOUS_POLICY=popular`, off by default).
+/// Whether `winner` has at least 3x the plays of every rival (`AMBIGUOUS_POLICY=popular`, the default).
 pub fn popular_beats_a_rival(winner: &CatalogTrack, rivals: &[CatalogTrack]) -> bool {
     let Some(top) = winner.popularity else {
         return false;
     };
-    let Some(best_rival) = rivals
-        .iter()
-        .filter(|rival| matcher::normalize(&rival.artist) != matcher::normalize(&winner.artist))
-        .filter_map(|rival| rival.popularity)
-        .max()
-    else {
+    let Some(best_rival) = rivals.iter().filter_map(|rival| rival.popularity).max() else {
         // No rival popularity to compare against.
         return false;
     };
     top >= best_rival.saturating_mul(3)
 }
 
+/// What the matcher reads of a hit.
+fn names(hit: &resolve::Hit) -> (&str, &str) {
+    (&hit.artist, &hit.title)
+}
+
 /// Turns a spoken request into a song, a question, or nothing; the caller checks [`remembered`] first.
+/// `rewrite` is slow, so it is only awaited when the words as heard match nothing.
 pub async fn resolve_request(
     request: &PlayRequest,
     catalog: &resolve::Catalog,
-    rewrite: Option<&str>,
+    rewrite: impl Future<Output = Option<String>> + Send,
     library: Option<&library::Library>,
     guild_id: serenity::model::id::GuildId,
     timing: &crate::timing::Timing,
 ) -> Resolved {
     let heard = request.query.clone();
+
+    // Guild history first: when it is sure, the catalog is not asked.
+    let mut remembered =
+        library.map_or_else(Vec::new, |library| library.history_hits(guild_id.get()));
+    remembered.retain(|hit| matcher::right_version(&heard, &hit.title));
+    let known = matcher::decide(&heard, &remembered, names);
+    if matches!(known, matcher::Verdict::Confident(_)) {
+        tracing::info!(said = %heard, "the play history alone resolved this request");
+        return decide(&known);
+    }
 
     // The target carries every reading of the phrase for the query plan.
     let mut hits = timing
@@ -608,36 +583,16 @@ pub async fn resolve_request(
             catalog.hits(&resolve::Target::from_request(request)),
         )
         .await;
+    hits.extend(remembered);
+    // The matcher keeps this order between equals, so the original comes before its covers.
+    hits.sort_by_key(|hit| Reverse(hit.popularity));
 
-    // Guild history joins the catalog hits: it can win, but must still explain the request.
-    if let Some(library) = library {
-        let remembered = library.history_hits(guild_id.get());
-        let confident = matches!(
-            matcher::decide(&heard, &remembered, |hit: &resolve::Hit| {
-                (hit.artist.as_str(), hit.title.as_str())
-            }),
-            matcher::Verdict::Confident(_)
-        );
-        if confident {
-            tracing::info!(said = %heard, "the play history alone resolved this request");
-            return matcher::decide(&heard, &remembered, |hit: &resolve::Hit| {
-                (hit.artist.as_str(), hit.title.as_str())
-            })
-            .into();
-        }
-        hits.extend(remembered);
-    }
-
-    let verdict = matcher::decide(&heard, &hits, |hit: &resolve::Hit| {
-        (hit.artist.as_str(), hit.title.as_str())
-    });
+    let verdict = matcher::decide(&heard, &hits, names);
     // Only when the heard words matched nothing, and only a confident rewrite replaces them.
     if matches!(verdict, matcher::Verdict::NoMatch)
         && let Some((rewritten, rewritten_hits)) = try_rewrite(catalog, rewrite, timing).await
     {
-        let alternative = matcher::decide(&rewritten, &rewritten_hits, |hit: &resolve::Hit| {
-            (hit.artist.as_str(), hit.title.as_str())
-        });
+        let alternative = matcher::decide(&rewritten, &rewritten_hits, names);
         if matches!(alternative, matcher::Verdict::Confident(_)) {
             tracing::info!(
                 heard = %heard,
@@ -663,12 +618,14 @@ pub fn remembered(library: &library::Library, heard: &str) -> Option<Resolved> {
 /// Runs the rewrite as a second request and returns its hits.
 async fn try_rewrite(
     catalog: &resolve::Catalog,
-    rewrite: Option<&str>,
+    rewrite: impl Future<Output = Option<String>> + Send,
     timing: &crate::timing::Timing,
 ) -> Option<(String, Vec<resolve::Hit>)> {
-    let rewritten = rewrite
-        .map(|text| text.trim())
-        .filter(|text| !text.is_empty())?;
+    let rewritten = rewrite.await?;
+    let rewritten = rewritten.trim();
+    if rewritten.is_empty() {
+        return None;
+    }
     let alternative = PlayRequest {
         query: rewritten.to_lowercase(),
         title: None,
@@ -701,7 +658,7 @@ fn decide(verdict: &matcher::Verdict<'_, resolve::Hit>) -> Resolved {
                 Some(top)
                     if crate::config::ambiguous_policy()
                         == crate::config::AmbiguousPolicy::Popular
-                        && popular_beats_a_rival(&top.to_track(), &tracks) =>
+                        && popular_beats_a_rival(&tracks[0], &tracks[1..]) =>
                 {
                     tracing::info!(
                         artist = %top.artist,
@@ -717,16 +674,15 @@ fn decide(verdict: &matcher::Verdict<'_, resolve::Hit>) -> Resolved {
                     if crate::config::ambiguous_policy()
                         == crate::config::AmbiguousPolicy::Auto =>
                 {
-                    let picked = most_played_same_title(options).unwrap_or(top);
                     tracing::info!(
-                        artist = %picked.artist,
-                        title = %picked.title,
-                        plays = ?picked.popularity,
+                        artist = %top.artist,
+                        title = %top.title,
+                        plays = ?top.popularity,
                         "AMBIGUOUS_POLICY=auto played the same title with the most plays"
                     );
                     Resolved::Track {
-                        track: picked.to_track(),
-                        durations: picked.durations.clone(),
+                        track: top.to_track(),
+                        durations: top.durations.clone(),
                     }
                 }
                 _ => Resolved::Ask(tracks),
@@ -756,7 +712,6 @@ pub async fn find_video(
             }],
             confident: true,
             threshold,
-            resolved: Some(track.clone()),
             requested: requested.to_string(),
         });
     }
@@ -776,7 +731,6 @@ pub async fn find_video(
 
     let mut choice = pick(&candidates, &target, threshold);
     choice.requested = requested.to_string();
-    choice.resolved = Some(track.clone());
     log_choice(&choice, &query);
     Ok(choice)
 }

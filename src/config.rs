@@ -171,17 +171,7 @@ impl Config {
             Some(prompt) => Some(prompt),
             None => Some(crate::model::REQUEST_PROMPT.to_string()),
         };
-        // Canary and Nemotron return empty text without it.
-        let asr_language = std::env::var("ASR_LANGUAGE")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
         let alert_channel_id = parse_optional_id(std::env::var("ALERT_CHANNEL_ID").ok())?;
-        let wake_words = std::env::var("WAKE_WORDS")
-            .map(|s| split_csv(&s))
-            .unwrap_or_else(|_| DEFAULT_WAKE_WORDS.iter().map(|w| w.to_string()).collect())
-            .into_iter()
-            .collect();
         Ok(Self {
             resolve_budget: std::time::Duration::from_millis(env_usize(
                 "RESOLVE_BUDGET_MS",
@@ -192,8 +182,9 @@ impl Config {
             asr_engine,
             request_model,
             asr_prompt,
-            asr_language,
-            wake_words,
+            // Canary and Nemotron return empty text without it.
+            asr_language: non_empty("ASR_LANGUAGE"),
+            wake_words: wake_words(&std::env::var("WAKE_WORDS").unwrap_or_default()),
             alert_channel_id,
             search_candidates: env_usize("SEARCH_CANDIDATES", DEFAULT_SEARCH_CANDIDATES)?
                 .clamp(1, 50),
@@ -203,20 +194,9 @@ impl Config {
                 0.0..=1000.0,
             )? as f64,
             unverified_chooser: env_bool("UNVERIFIED_CHOOSER", DEFAULT_UNVERIFIED_CHOOSER)?,
-            wake_model: std::env::var("WAKE_MODEL")
-                .ok()
-                .map(|m| m.trim().to_string())
-                .filter(|m| !m.is_empty())
-                .unwrap_or_else(|| DEFAULT_WAKE_MODEL.to_string()),
-            llm_endpoint: std::env::var("LLM_ENDPOINT")
-                .ok()
-                .map(|e| e.trim().to_string())
-                .filter(|e| !e.is_empty()),
-            llm_model: std::env::var("LLM_MODEL")
-                .ok()
-                .map(|m| m.trim().to_string())
-                .filter(|m| !m.is_empty())
-                .unwrap_or_else(|| DEFAULT_LLM_MODEL.to_string()),
+            wake_model: non_empty("WAKE_MODEL").unwrap_or_else(|| DEFAULT_WAKE_MODEL.to_string()),
+            llm_endpoint: non_empty("LLM_ENDPOINT"),
+            llm_model: non_empty("LLM_MODEL").unwrap_or_else(|| DEFAULT_LLM_MODEL.to_string()),
             library_path: library_path(std::env::var("LIBRARY_PATH").ok()),
             sticky_dashboard: env_bool("STICKY_DASHBOARD", false)?,
         })
@@ -230,7 +210,7 @@ pub enum AmbiguousPolicy {
     Auto,
     /// Offer the choices.
     Ask,
-    /// Play whichever is far more popular.
+    /// Play the most-played one if it is far ahead, else offer the choices.
     Popular,
 }
 
@@ -239,13 +219,14 @@ impl AmbiguousPolicy {
         match value.map(str::trim) {
             Some(value) if value.eq_ignore_ascii_case("auto") => Self::Auto,
             Some(value) if value.eq_ignore_ascii_case("popular") => Self::Popular,
+            None | Some("") => Self::Popular,
             // A typo asks: an extra click beats a wrong song.
             _ => Self::Ask,
         }
     }
 }
 
-/// Reads `AMBIGUOUS_POLICY`, treating unset as `ask`.
+/// Reads `AMBIGUOUS_POLICY`, treating unset as `popular`.
 pub fn ambiguous_policy() -> AmbiguousPolicy {
     AmbiguousPolicy::parse(std::env::var("AMBIGUOUS_POLICY").ok().as_deref())
 }
@@ -271,12 +252,17 @@ fn non_empty(name: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-fn split_csv(value: &str) -> Vec<String> {
-    value
+/// Reads `WAKE_WORDS`; without any word the default is used, as nothing could wake the bot.
+fn wake_words(value: &str) -> HashSet<String> {
+    let words: HashSet<String> = value
         .split(',')
         .map(|w| w.trim().to_ascii_lowercase())
         .filter(|w| !w.is_empty())
-        .collect()
+        .collect();
+    if words.is_empty() {
+        return DEFAULT_WAKE_WORDS.iter().map(|w| w.to_string()).collect();
+    }
+    words
 }
 
 #[cfg(test)]

@@ -117,7 +117,7 @@ impl CatalogQuery {
 pub enum ProviderError {
     /// The provider could not be reached, or answered with something unusable.
     Unavailable,
-    /// The provider is refusing requests for now. Opens the breaker.
+    /// The provider is refusing requests for now.
     RateLimited,
     /// The provider answered with something this code could not read.
     BadResponse,
@@ -199,7 +199,7 @@ impl Guard {
         match breaker.opened {
             Some(at) if at.elapsed() < self.open_for() => true,
             Some(_) => {
-                // Half-open: let exactly one request through and wait to see.
+                // Half-open: one more failure opens it again.
                 breaker.opened = None;
                 breaker.failures = BREAKER_FAILURES - 1;
                 false
@@ -404,15 +404,21 @@ fn rows(body: &serde_json::Value) -> Vec<&serde_json::Value> {
     out
 }
 
-/// One album row; the subtitle ("Album • A & B • 2017") is split on the bullet since artists span several runs.
+/// A row's second line ("Album • A & B • 2017"); its parts are split by bullets, since artists span several runs.
+fn subtitle(row: &serde_json::Value) -> Option<String> {
+    Some(
+        row.pointer("/flexColumns/1/musicResponsiveListItemFlexColumnRenderer/text/runs")?
+            .as_array()?
+            .iter()
+            .filter_map(|run| run.get("text").and_then(serde_json::Value::as_str))
+            .collect(),
+    )
+}
+
+/// One album row.
 fn album(row: &serde_json::Value) -> Option<CatalogAlbum> {
     let title = column(row, 0)?;
-    let subtitle: String = row
-        .pointer("/flexColumns/1/musicResponsiveListItemFlexColumnRenderer/text/runs")?
-        .as_array()?
-        .iter()
-        .filter_map(|run| run.get("text").and_then(serde_json::Value::as_str))
-        .collect();
+    let subtitle = subtitle(row)?;
     let parts: Vec<&str> = subtitle.split('\u{2022}').map(str::trim).collect();
     let kind = ReleaseKind::from_label(parts.first()?)?;
     let artist = parts.get(1).filter(|a| !a.is_empty())?.to_string();
@@ -436,10 +442,9 @@ fn album(row: &serde_json::Value) -> Option<CatalogAlbum> {
 /// One `musicResponsiveListItemRenderer` as a track, when it is a song.
 fn song(row: &serde_json::Value) -> Option<CatalogTrack> {
     let title = column(row, 0)?;
-    // Subtitle runs: artist first, running time the last clock-like run; the album between can be anything.
-    let subtitle = runs(row, 1)?;
-    let artist = subtitle.first()?.trim().to_string();
-    let duration = subtitle
+    // Artists first, running time the last clock-like run; the album between can be anything.
+    let artist = subtitle(row)?.split('\u{2022}').next()?.trim().to_string();
+    let duration = runs(row, 1)?
         .iter()
         .rev()
         .find_map(|run| run.trim().parse_clock().ok())
@@ -521,7 +526,7 @@ impl Clock for str {
                 .ok_or(())?;
             fields += 1;
         }
-        if !(1..=3).contains(&fields) || seconds == 0 {
+        if !(2..=3).contains(&fields) || seconds == 0 {
             return Err(());
         }
         Ok(Duration::from_secs(seconds))
@@ -552,27 +557,10 @@ pub struct Reading {
     pub title: Option<String>,
     /// What the speaker said after it.
     pub artist: Option<String>,
-    /// What to ask the catalog for this reading.
-    pub query: String,
 }
 
 /// Max readings per request; past three " by "s it is a conversation, not a title.
 const MAX_READINGS: usize = 3;
-
-impl Reading {
-    fn new(title: Option<String>, artist: Option<String>, raw: &str) -> Self {
-        let query = match (title.as_deref(), artist.as_deref()) {
-            (Some(artist), Some(title)) => format!("{title} {artist}"),
-            (_, Some(artist)) => artist.to_string(),
-            _ => raw.to_string(),
-        };
-        Self {
-            title,
-            artist,
-            query,
-        }
-    }
-}
 
 impl Target {
     /// Every reading of `request`, most likely first.
@@ -580,25 +568,21 @@ impl Target {
         let raw = request.query.clone();
         let guessed = (request.title.clone(), request.artist.clone());
         let mut readings: Vec<Reading> = Vec::new();
-        for (title, artist) in std::iter::once(guessed.clone()).chain(
+        for (title, artist) in std::iter::once(guessed).chain(
             request
                 .splits
                 .iter()
                 .map(|(title, artist)| (Some(title.clone()), Some(artist.clone()))),
         ) {
-            push_reading(&mut readings, Reading::new(title, artist, &raw));
+            push_reading(&mut readings, Reading { title, artist });
         }
-        push_reading(&mut readings, Reading::new(None, None, &raw));
         Self { readings, raw }
     }
 }
 
-/// Adds a reading unless its query duplicates one ("stand by me" splits alike at either " by ").
+/// Adds a reading unless it is already there.
 fn push_reading(out: &mut Vec<Reading>, reading: Reading) {
-    if out.len() >= MAX_READINGS {
-        return;
-    }
-    if !out.iter().any(|kept| kept.query == reading.query) {
+    if out.len() < MAX_READINGS && !out.contains(&reading) {
         out.push(reading);
     }
 }
@@ -612,7 +596,7 @@ pub struct Hit {
     pub durations: Vec<f64>,
     /// Providers disagreed by more than [`crate::search::DURATION_TOLERANCE_SECS`], so no length is trusted.
     pub duration_uncertain: bool,
-    /// The highest popularity any provider reported.
+    /// The first popularity a provider reported.
     pub popularity: Option<u32>,
     /// The provider-known YouTube video, carried to the fetch to skip searching. See [`CatalogTrack::video_id`].
     pub video_id: Option<String>,
@@ -877,24 +861,16 @@ async fn guarded_call<T>(
 /// How many queries one provider is asked per request.
 const MAX_QUERIES_PER_PROVIDER: usize = 4;
 
-/// A title with nothing set aside in brackets and no featured artist.
-fn is_plain_title(title: &str) -> bool {
-    let lower = title.to_lowercase();
-    !lower.contains(['(', '['])
-        && !lower.contains(" feat.")
-        && !lower.contains(" feat ")
-        && !lower.contains(" ft.")
-}
-
-/// Merges provider results into one list, de-duplicated on the song.
+/// Merges provider results into one list, de-duplicated on the song and its version.
 fn merge(found: Vec<CatalogTrack>) -> Vec<Hit> {
     let mut hits: Vec<Hit> = Vec::new();
-    let mut index: HashMap<(String, String), usize> = HashMap::new();
+    let mut index: HashMap<(String, String, Vec<String>), usize> = HashMap::new();
 
     for track in found {
         let key = (
             matcher::normalize(&track.artist),
             matcher::normalize(&track.title),
+            matcher::version(&track.title),
         );
         if key.1.is_empty() {
             continue;
@@ -915,7 +891,10 @@ fn merge(found: Vec<CatalogTrack>) -> Vec<Hit> {
 
         let hit = &mut hits[slot];
         // "Dracula (feat. JENNIE)" normalizes like "Dracula" but is another recording; the plain one wins.
-        match (is_plain_title(&hit.title), is_plain_title(&track.title)) {
+        match (
+            matcher::is_plain_title(&hit.title),
+            matcher::is_plain_title(&track.title),
+        ) {
             (false, true) => {
                 hit.title = track.title.clone();
                 hit.durations = track.duration_secs.into_iter().collect();

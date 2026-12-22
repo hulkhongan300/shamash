@@ -38,28 +38,9 @@ fn a_missing_handy_binary_names_the_fix() {
 }
 
 #[test]
-fn the_json_line_is_found_even_after_log_output() {
-    let transcriber = HandyTranscriber::new(crate::model::SMALL_MODEL_ID);
-    let stdout = "noise\n{\"load_ms\":5,\"transcribe_ms\":[7],\"text\":\"bot play lofi\"}\n";
-    let parsed: HandyOutput = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+fn the_json_line_is_found_among_other_output() {
+    let stdout = "noise\n{\"load_ms\":5,\"transcribe_ms\":[7],\"text\":\"bot play lofi\"}\nbye\n";
+    let parsed = last_output(stdout).expect("the JSON line");
     assert_eq!(parsed.text, "bot play lofi");
-    assert_eq!(parsed.load_ms, 5);
-    let _ = &transcriber;
-}
-
-/// `--transcribe-file` has no `--language`, so a model needing one returns empty text silently.
-#[test]
-fn the_default_model_does_not_need_a_language_hint() {
-    assert!(
-        !crate::model::SMALL_MODEL_ID.contains("canary"),
-        "needs -l <lang>"
-    );
-    assert!(
-        !crate::model::SMALL_MODEL_ID.contains("nemotron"),
-        "returns empty on short audio"
-    );
-    assert!(
-        crate::model::SMALL_MODEL_ID.contains("parakeet"),
-        "no language hint needed"
-    );
+    assert!(last_output("noise\n").is_none());
 }

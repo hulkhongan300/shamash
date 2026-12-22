@@ -5,12 +5,13 @@ use crate::search::Candidate;
 use anyhow::Context;
 use innertube_rs::endpoints::{player, search};
 use innertube_rs::{
-    GetVideoInfoOptions, SearchFilters, SearchResultItem, SearchTypeFilter, SearchVideoItem,
-    Session, SessionOptions, StreamingFormat,
+    GetVideoInfoOptions, PlayerResponse, SearchFilters, SearchResultItem, SearchTypeFilter,
+    SearchVideoItem, Session, SessionOptions, StreamingFormat, VideoDetails,
 };
 use reqwest::header::HeaderMap;
+use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::OnceCell;
+use tokio::sync::Mutex;
 
 /// The longest one audio lookup may take before yt-dlp is used instead.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -18,17 +19,25 @@ const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 /// The client whose audio URLs need no solving; see the module docs.
 const AUDIO_CLIENT: &str = "VISIONOS";
 
-/// The shared connection, opened on first use and retried if that failed; a bare `Session`, as visionos needs no player script.
-async fn client() -> anyhow::Result<&'static Session> {
-    static CLIENT: OnceCell<Session> = OnceCell::const_new();
-    CLIENT
-        .get_or_try_init(|| async {
-            tokio::time::timeout(LOOKUP_TIMEOUT, Session::create(session_options()))
-                .await
-                .context("innertube setup took too long")?
-                .context("innertube setup failed")
-        })
+/// The shared connection; a bare `Session`, as visionos needs no player script.
+static CLIENT: Mutex<Option<Arc<Session>>> = Mutex::const_new(None);
+
+/// The shared connection, opened on first use and retried if that failed.
+async fn client() -> anyhow::Result<Arc<Session>> {
+    let mut client = CLIENT.lock().await;
+    if let Some(session) = &*client {
+        return Ok(session.clone());
+    }
+    let session = tokio::time::timeout(LOOKUP_TIMEOUT, Session::create(session_options()))
         .await
+        .context("innertube setup took too long")?
+        .context("innertube setup failed")?;
+    Ok(client.insert(Arc::new(session)).clone())
+}
+
+/// Opens a new session next time: YouTube refuses the URLs of about one session in five for as long as it lives.
+pub async fn renew_session() {
+    CLIENT.lock().await.take();
 }
 
 /// A cookie, even empty, stops innertube-rs from reading `.env`, which holds the Discord token.
@@ -49,7 +58,9 @@ pub async fn search(query: &str, count: usize, budget: Duration) -> anyhow::Resu
         ..Default::default()
     };
     let found = tokio::time::timeout(budget, async {
-        anyhow::Ok(search::search_with_filters(client().await?, query, Some(&filters), None).await?)
+        anyhow::Ok(
+            search::search_with_filters(&*client().await?, query, Some(&filters), None).await?,
+        )
     })
     .await
     .map_err(|_| anyhow::anyhow!("innertube search for '{query}' took longer than {budget:?}"))?
@@ -94,17 +105,42 @@ pub fn views(text: &str) -> Option<u64> {
         .ok()
 }
 
-/// The audio of `video_id` to stream, or why there is none.
-pub async fn streamable(video_id: &str) -> anyhow::Result<Streamable> {
+/// The title, channel, length and link of `video_id`, or `None` if YouTube does not give them.
+pub async fn describe(video_id: &str) -> Option<Candidate> {
+    match player_response(video_id).await {
+        Ok(info) => described(info.video_details?),
+        Err(e) => {
+            tracing::info!("innertube could not describe {video_id}: {e:#}");
+            None
+        }
+    }
+}
+
+/// A video's own details in the shape a search hit has.
+fn described(video: VideoDetails) -> Option<Candidate> {
+    let given = |text: String| Some(text).filter(|text| !text.trim().is_empty());
+    Some(Candidate {
+        title: Some(given(video.title)?),
+        url: format!("https://www.youtube.com/watch?v={}", video.video_id),
+        view_count: video.view_count.as_deref().and_then(views),
+        // A live stream's length is zero.
+        duration: seconds(&video.length_seconds).filter(|length| *length > 0.0),
+        channel: given(video.author),
+        id: Some(video.video_id),
+    })
+}
+
+/// YouTube's answer about `video_id`: its details and its formats.
+async fn player_response(video_id: &str) -> anyhow::Result<PlayerResponse> {
     let options = GetVideoInfoOptions {
         client: Some(AUDIO_CLIENT.to_string()),
         ..Default::default()
     };
-    let info = tokio::time::timeout(LOOKUP_TIMEOUT, async {
+    tokio::time::timeout(LOOKUP_TIMEOUT, async {
         // No signature timestamp: it only matters for scrambled URLs, which visionos never sends.
         anyhow::Ok(
             player::fetch_player_response_with_options(
-                client().await?,
+                &*client().await?,
                 video_id,
                 None,
                 Some(&options),
@@ -113,9 +149,13 @@ pub async fn streamable(video_id: &str) -> anyhow::Result<Streamable> {
         )
     })
     .await
-    .map_err(|_| anyhow::anyhow!("innertube took longer than {LOOKUP_TIMEOUT:?}"))??;
+    .map_err(|_| anyhow::anyhow!("innertube took longer than {LOOKUP_TIMEOUT:?}"))?
+}
 
-    let formats = info
+/// The audio of `video_id` to stream, or why there is none.
+pub async fn streamable(video_id: &str) -> anyhow::Result<Streamable> {
+    let formats = player_response(video_id)
+        .await?
         .streaming_data
         .map(|data| data.adaptive_formats)
         .unwrap_or_default();

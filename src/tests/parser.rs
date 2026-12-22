@@ -210,9 +210,16 @@ fn a_trailing_come_on_is_dropped() {
     );
 }
 
-/// "come on" and "welcome on" are plausible titles, never eaten.
+/// Only a "Come on." that is its own sentence is an aside.
 #[test]
 fn a_title_that_looks_like_the_aside_is_kept() {
+    assert_eq!(
+        parser()
+            .command("Groovy, play Baby Come On.")
+            .unwrap()
+            .query,
+        "baby come on"
+    );
     assert_eq!(
         parser().parse("groovy play come on").unwrap().query,
         "come on"
@@ -389,14 +396,6 @@ fn reports_why_a_transcript_was_rejected() {
 }
 
 #[test]
-fn exposes_configured_wake_words() {
-    let parser = parser();
-    let words = parser.wake_words();
-    assert!(words.contains("shamash"));
-    assert!(words.contains("groovy"));
-}
-
-#[test]
 fn a_capitalised_wake_word_is_the_same_word() {
     let parser = CommandParser::new(["Groovy".to_string()]);
     assert!(parser.parse("groovy play despacito").is_some());
@@ -427,25 +426,6 @@ fn a_short_wake_word_must_be_heard_exactly() {
         parser.parse("Bot play despacito").unwrap().query,
         "despacito"
     );
-}
-
-#[test]
-fn builds_a_request_from_the_half_that_followed_a_pause() {
-    let parser = parser();
-    let req = parser.request_from_query("Lo-fi hip hop.").unwrap();
-    assert_eq!(req.query, "lofi hip hop");
-
-    let req = parser.request_from_query("Dracula by Tame Impala").unwrap();
-    assert_eq!(req.query, "dracula by tame impala");
-    assert_eq!(req.title.as_deref(), Some("dracula"));
-    assert_eq!(req.artist.as_deref(), Some("tame impala"));
-}
-
-#[test]
-fn a_pause_with_nothing_after_it_is_not_a_request() {
-    let parser = parser();
-    assert!(parser.request_from_query("   ").is_none());
-    assert!(parser.request_from_query("").is_none());
 }
 
 #[test]
@@ -736,6 +716,31 @@ fn and_play_or_and_then_always_starts_another_song() {
     }
 }
 
+/// "and then by the beatles" is the end of a title and its artist, not another song.
+#[test]
+fn a_title_ending_in_and_then_or_and_play_keeps_its_artist() {
+    for query in [
+        "now and then by the beatles",
+        "every now and then by garth brooks",
+        "come out and play by the offspring",
+    ] {
+        assert_eq!(queries(query, false), [query]);
+        assert_eq!(queries(query, true), [query]);
+    }
+    assert_eq!(
+        queries("dracula and by the way", true),
+        ["dracula", "by the way"]
+    );
+}
+
+#[test]
+fn a_second_song_can_be_asked_for_in_portuguese() {
+    for query in ["dracula e toca evidências", "dracula e depois evidências"] {
+        assert_eq!(queries(query, false), ["dracula", "evidências"]);
+    }
+    assert_eq!(queries("xutos e pontapés", true), ["xutos e pontapés"]);
+}
+
 #[test]
 fn a_bare_and_splits_only_when_asked() {
     assert_eq!(queries("me and bobby mcgee", false), ["me and bobby mcgee"]);
@@ -785,6 +790,15 @@ fn skip_stop_pause_lock_and_unlock_are_controls() {
         ("groovy pause the music", Control::Pause),
         ("Groovy, resume.", Control::Resume),
         ("groovy un pause", Control::Resume),
+        ("Groovy, stop the music please.", Control::Stop),
+        ("Groovy, skip this song please.", Control::Skip),
+        ("Groovy, please could you skip this?", Control::Skip),
+        ("Groovy, skip that song.", Control::Skip),
+        ("Groovy, next track.", Control::Skip),
+        ("Groovy, skip to the next song.", Control::Skip),
+        ("Groovy, stop playing music.", Control::Stop),
+        ("Groovy, continue playing.", Control::Resume),
+        ("gravy stop", Control::Stop),
     ] {
         assert_eq!(parser.control(heard), Some(control), "{heard:?}");
         assert!(parser.wakes_on(heard), "the gate missed {heard:?}");
@@ -800,6 +814,58 @@ fn skip_stop_pause_lock_and_unlock_are_controls() {
     ] {
         assert_eq!(parser.control(heard), None, "{heard:?} is not a control");
     }
+}
+
+/// "Play next" means the queue, while a title that starts with a control word is a song.
+#[test]
+fn play_next_skips_and_titles_like_controls_still_play() {
+    let parser = parser();
+    for heard in [
+        "Groovy, play next.",
+        "Groovy, play the next song.",
+        "Groovy, could you play the next one please?",
+        "Groovy played next song.",
+    ] {
+        assert_eq!(parser.control(heard), Some(Control::Skip), "{heard:?}");
+        assert!(parser.command(heard).is_err(), "{heard:?} is not a song");
+        assert!(parser.wakes_on(heard), "the gate missed {heard:?}");
+    }
+    for title in [
+        "stop",
+        "pause",
+        "next to me",
+        "the next episode",
+        "skip to my lou",
+        "stop this song",
+        "please please me",
+        "one more time",
+    ] {
+        let heard = format!("Groovy, play {title}.");
+        assert_eq!(parser.control(&heard), None, "{heard:?}");
+        assert_eq!(parser.command(&heard).unwrap().query, title);
+    }
+}
+
+/// The gate stays loose, as the wake model may write this for "groovy stop".
+#[test]
+fn somebody_who_stopped_is_not_the_bot_being_stopped() {
+    let parser = parser();
+    for heard in ["And then Robbie stopped.", "Ruby skipped this one."] {
+        assert_eq!(parser.control(heard), None, "{heard:?} is not a control");
+        assert!(parser.wakes_on(heard), "the gate missed {heard:?}");
+    }
+    assert!(parser.unlocks_on("ruby unlocked"));
+}
+
+#[test]
+fn please_may_come_before_the_ask() {
+    assert_eq!(
+        parser()
+            .command("Groovy, please can you play Dracula?")
+            .unwrap()
+            .query,
+        "dracula"
+    );
 }
 
 #[test]
@@ -823,6 +889,12 @@ fn portuguese_commands_are_heard() {
         ),
         ("Groovy, por favor toca Evidências", "evidências"),
         ("Groovy, coloca Amor de Água Fresca", "amor de água fresca"),
+        ("Groovy, podes pôr Evidências?", "evidências"),
+        ("Groovy, podes meter Evidências?", "evidências"),
+        ("Groovy, podes colocar Evidências?", "evidências"),
+        ("Groovy, põe a tocar Evidências.", "evidências"),
+        ("Groovy, toca a música Evidências.", "evidências"),
+        ("Groovy, toca A Música.", "a música"),
     ] {
         assert!(parser.wakes_on(heard), "the gate missed {heard:?}");
         assert_eq!(
@@ -837,6 +909,13 @@ fn portuguese_commands_are_heard() {
         ("Groovy, para a música.", Control::Stop),
         ("Groovy, pausa.", Control::Pause),
         ("Groovy, continua por favor.", Control::Resume),
+        ("Groovy, próxima música.", Control::Skip),
+        ("Groovy, toca a próxima canção.", Control::Skip),
+        ("Groovy, podes passar à frente?", Control::Skip),
+        ("Groovy, podes parar a música, por favor?", Control::Stop),
+        ("Groovy, para de tocar.", Control::Stop),
+        ("Groovy, mete em pausa.", Control::Pause),
+        ("Groovy, podes pôr em pausa?", Control::Pause),
     ] {
         assert!(parser.wakes_on(heard), "the gate missed {heard:?}");
         assert_eq!(parser.control(heard), Some(control), "for {heard:?}");

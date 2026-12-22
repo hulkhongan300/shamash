@@ -5,9 +5,6 @@ use crate::segment::tests::{Marked, quiet, voice};
 struct FixedText(&'static str);
 
 impl Transcriber for FixedText {
-    fn sample_rate(&self) -> u32 {
-        16_000
-    }
     fn transcribe(&self, _samples: &[f32]) -> anyhow::Result<String> {
         Ok(self.0.to_string())
     }
@@ -28,6 +25,13 @@ fn checks(steps: &[Step]) -> usize {
         .iter()
         .filter(|s| matches!(s, Step::Check { closing: None, .. }))
         .count()
+}
+
+fn closing(steps: Vec<Step>) -> Option<Vec<f32>> {
+    steps.into_iter().find_map(|s| match s {
+        Step::Check { closing, .. } => closing,
+        Step::Heard(_) => None,
+    })
 }
 
 #[test]
@@ -60,7 +64,7 @@ fn a_woken_utterance_is_delivered_whole() {
     let armed = Armed::default();
     let mut gate = gate(&armed);
     gate.push(1, &voice(40));
-    let heard = gate.transcribed(1, "groovy play dracula", None);
+    let heard = gate.transcribed(1, "groovy play dracula", None, false);
     assert!(matches!(heard[..], [Heard::Wake { ssrc: 1 }]));
 
     gate.push(1, &voice(100));
@@ -69,7 +73,9 @@ fn a_woken_utterance_is_delivered_whole() {
         .into_iter()
         .find_map(|s| match s {
             Step::Heard(Heard::Utterance {
-                audio, woke: true, ..
+                audio,
+                armed: false,
+                ..
             }) => Some(audio),
             _ => None,
         })
@@ -82,7 +88,10 @@ fn ordinary_speech_is_not_delivered() {
     let armed = Armed::default();
     let mut gate = gate(&armed);
     gate.push(1, &voice(40));
-    assert!(gate.transcribed(1, "what is for lunch", None).is_empty());
+    assert!(
+        gate.transcribed(1, "what is for lunch", None, false)
+            .is_empty()
+    );
     let steps = gate.push(1, &quiet(50));
     let Some(Step::Check {
         closing: Some(audio),
@@ -94,7 +103,7 @@ fn ordinary_speech_is_not_delivered() {
     };
     assert!(window.len() <= samples(WAKE_WINDOW));
     assert!(
-        gate.transcribed(1, "what is for lunch", Some(audio))
+        gate.transcribed(1, "what is for lunch", Some(audio), false)
             .is_empty()
     );
 }
@@ -104,9 +113,18 @@ fn a_wake_word_in_conversation_does_not_wake() {
     let armed = Armed::default();
     let mut gate = gate(&armed);
     gate.push(1, &voice(40));
-    assert!(gate.transcribed(1, "that is so groovy", None).is_empty());
-    assert!(gate.transcribed(1, "i told groovy to", None).is_empty());
-    assert!(gate.transcribed(1, "but play it again", None).is_empty());
+    assert!(
+        gate.transcribed(1, "that is so groovy", None, false)
+            .is_empty()
+    );
+    assert!(
+        gate.transcribed(1, "i told groovy to", None, false)
+            .is_empty()
+    );
+    assert!(
+        gate.transcribed(1, "but play it again", None, false)
+            .is_empty()
+    );
 }
 
 #[test]
@@ -114,25 +132,11 @@ fn a_wake_word_at_the_very_end_is_caught_by_the_closing_check() {
     let armed = Armed::default();
     let mut gate = gate(&armed);
     gate.push(1, &voice(40));
-    let steps = gate.push(1, &quiet(50));
-    let Some(Step::Check {
-        closing: Some(audio),
-        ..
-    }) = steps.into_iter().next()
-    else {
-        panic!("expected a closing check");
-    };
-    let heard = gate.transcribed(1, "okay shamash play", Some(audio));
+    let audio = closing(gate.push(1, &quiet(50))).expect("a closing check");
+    let heard = gate.transcribed(1, "okay shamash play", Some(audio), false);
     assert!(matches!(
         heard[..],
-        [
-            Heard::Wake { .. },
-            Heard::Utterance {
-                woke: true,
-                armed: false,
-                ..
-            }
-        ]
+        [Heard::Wake { .. }, Heard::Utterance { armed: false, .. }]
     ));
 }
 
@@ -141,8 +145,8 @@ fn one_utterance_wakes_only_once() {
     let armed = Armed::default();
     let mut gate = gate(&armed);
     gate.push(1, &voice(40));
-    assert_eq!(gate.transcribed(1, "groovy play", None).len(), 1);
-    assert!(gate.transcribed(1, "groovy play", None).is_empty());
+    assert_eq!(gate.transcribed(1, "groovy play", None, false).len(), 1);
+    assert!(gate.transcribed(1, "groovy play", None, false).is_empty());
     assert_eq!(checks(&gate.push(1, &voice(100))), 0);
 }
 
@@ -153,16 +157,71 @@ fn an_armed_speaker_is_delivered_without_a_wake_word() {
     armed.arm(7);
     let steps = gate.push(7, &voice(60));
     assert_eq!(checks(&steps), 0, "an armed speaker is not wake-checked");
-    let steps = gate.push(7, &quiet(50));
+    let closing = closing(gate.push(7, &quiet(50)));
+    // The wake model writes nothing for a cough, so the request is still to come.
+    assert!(gate.transcribed(7, " ", closing.clone(), true).is_empty());
+    assert!(armed.is_armed(7), "a noise must not use the arming up");
+    let heard = gate.transcribed(7, "dracula", closing, true);
+    assert!(matches!(heard[..], [Heard::Utterance { armed: true, .. }]));
+    assert!(!armed.is_armed(7), "arming is consumed");
+}
+
+/// The deadline is for starting to answer, not for finishing.
+#[test]
+fn a_request_begun_before_the_deadline_counts_after_it() {
+    let armed = Armed::default();
+    let mut gate = gate(&armed);
+    let deadline = armed.arm(7);
+    gate.push(7, &voice(60));
+    armed.expire(7, deadline);
+    assert!(closing(gate.push(7, &quiet(50))).is_some());
+}
+
+/// Discord drops a leaver from the ticks; without an utterance the music stays ducked for good.
+#[test]
+fn a_woken_speaker_who_leaves_still_ends_their_utterance() {
+    let mut gate = gate(&Armed::default());
+    gate.tick(&[(1, voice(40))]);
+    gate.transcribed(1, "groovy play", None, false);
+    let steps = gate.tick(&[(2, quiet(1))]);
     assert!(matches!(
         steps[..],
-        [Step::Heard(Heard::Utterance {
-            armed: true,
-            woke: false,
-            ..
-        })]
+        [Step::Heard(Heard::Utterance { ssrc: 1, .. })]
     ));
-    assert!(!armed.is_armed(7), "arming is consumed");
+    assert_eq!(gate.speakers.len(), 1, "the leaver is forgotten");
+}
+
+/// The length cap would otherwise cut a request that follows a long sentence.
+#[test]
+fn a_request_after_long_speech_is_not_cut() {
+    let mut gate = gate(&Armed::default());
+    gate.push(1, &voice(800));
+    gate.transcribed(1, "groovy play", None, false);
+    assert!(gate.push(1, &voice(300)).is_empty(), "cut by the cap");
+}
+
+#[test]
+fn a_pause_is_not_checked_twice() {
+    let mut gate = gate(&Armed::default());
+    let count = |gate: &mut WakeGate, audio: Vec<f32>| -> usize {
+        audio.chunks(320).map(|c| checks(&gate.push(1, c))).sum()
+    };
+    count(&mut gate, voice(40));
+    assert!(count(&mut gate, quiet(20)) <= 1);
+    assert_eq!(count(&mut gate, quiet(18)), 0, "nothing new was said");
+}
+
+/// With the rolling checks left out, a wake word early in the utterance is only in the closing one.
+#[test]
+fn a_gate_that_is_behind_checks_the_whole_utterance_once() {
+    let mut gate = gate(&Armed::default());
+    gate.behind = true;
+    assert_eq!(checks(&gate.push(1, &voice(300))), 0);
+    let steps = gate.push(1, &quiet(50));
+    let [Step::Check { window, .. }] = &steps[..] else {
+        panic!("expected one closing check");
+    };
+    assert!(window.len() >= 300 * crate::segment::VAD_FRAME);
 }
 
 #[test]
@@ -171,7 +230,7 @@ fn speakers_are_kept_apart() {
     let mut gate = gate(&armed);
     gate.push(1, &voice(40));
     gate.push(2, &voice(40));
-    gate.transcribed(1, "groovy play", None);
+    gate.transcribed(1, "groovy play", None, false);
     let other = gate.push(2, &quiet(50));
     assert!(
         other

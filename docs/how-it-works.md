@@ -86,9 +86,10 @@ turn. "stand by me by ben e king" is first tried as *Ben E. King — Stand By Me
 
 Some titles are not distinctive. "Look at Me" has been recorded by Naughty Boy,
 Tems, The Neighbourhood and others, and a request that names no artist gives
-the catalog nothing to choose by. By default the bot offers the choices instead of aiming the search at an
-artist nobody asked for. `AMBIGUOUS_POLICY=auto` plays the most-played one
-instead.
+the catalog nothing to choose by. The bot plays the recording with at least 3
+times the plays of the others. When none is that far ahead, it offers the
+choices, most played first. `AMBIGUOUS_POLICY=ask` always offers them, and
+`auto` always plays the most-played one.
 
 ## Albums
 
@@ -140,15 +141,17 @@ running time, the scorer cannot tell the studio recording from a remix of it.
 
 ## Playback and caching
 
-A song usually plays before it is cached. One yt-dlp call lists the video's
-formats, and the AAC stream is played straight from YouTube while it is written
-to the cache in the background. The first audio then arrives after a few
-kilobytes instead of the whole file. On a ten-song cold benchmark the median
-went from about 2.2 s to about 1.8 s.
+A song usually plays before it is cached. The bot asks YouTube for the video's
+AAC stream itself, in about 0.1 s, and leaves it to yt-dlp when YouTube refuses.
+The stream is played straight from YouTube while it is written to the cache in
+the background, so the first audio arrives after a few kilobytes instead of the
+whole file.
 
 The stream URL is signed and expires. If YouTube answers 403, or nothing
-arrives within 2.5 s, yt-dlp fetches a fresh stream URL. If that one fails too,
-the song is downloaded and played from the cache.
+arrives within 2.5 s, the bot opens a new YouTube session and asks again, since
+YouTube refuses every URL of some sessions. If that fails too, yt-dlp fetches a
+stream URL, and as a last resort the song is downloaded and played from the
+cache.
 
 Each song is cached under its video id in `$XDG_CACHE_HOME/shamash/` (by
 default `~/.cache/shamash/`). The newest few downloads are kept, so a repeated

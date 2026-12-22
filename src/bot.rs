@@ -2,7 +2,7 @@ use crate::config::{AsrEngine, Config};
 use crate::dashboard;
 use crate::direct::DirectTranscriber;
 use crate::parakeet::HandyTranscriber;
-use crate::player::{Page, Player};
+use crate::player::{Owner, Page, Player};
 use crate::resolve;
 use crate::state::{
     BigModelsKey, ConfigKey, HttpClientKey, ListenLock, ListenLockKey, PlayerKey, TranscriberKey,
@@ -47,7 +47,7 @@ pub async fn start(config: Config) -> anyhow::Result<()> {
         config.asr_language.as_deref(),
         config.asr_prompt.as_deref(),
     ));
-    log_configuration(&config, &big_models);
+    log_configuration(&config);
 
     let mut intents = GatewayIntents::GUILDS | GatewayIntents::GUILD_VOICE_STATES;
     // Not privileged, and without MESSAGE_CONTENT: sticky mode only needs to know a message came.
@@ -81,7 +81,7 @@ fn build_transcriber(
 }
 
 /// Logs the loaded settings, one `info!` per setting, so a misconfigured run is obvious.
-fn log_configuration(config: &Config, big_models: &BigModels) {
+fn log_configuration(config: &Config) {
     let mut wake_words: Vec<&str> = config.wake_words.iter().map(String::as_str).collect();
     wake_words.sort_unstable();
     let asr = match config.asr_engine {
@@ -109,7 +109,6 @@ fn log_configuration(config: &Config, big_models: &BigModels) {
         asr_engine = asr,
         wake_model = %config.wake_model,
         request_model = %config.request_model,
-        request_model_loaded = big_models.is_loaded(),
         asr_language = config.asr_language.as_deref().unwrap_or("auto"),
         rewrite_model = %rewrite,
         wake_words = %wake_words.join(", "),
@@ -141,6 +140,7 @@ fn commands() -> Vec<CreateCommand> {
                     "Start typing to pick a song, or paste a YouTube video, playlist or album link",
                 )
                 .required(true)
+                .max_length(200)
                 .set_autocomplete(true),
             ),
     ]
@@ -337,27 +337,24 @@ impl Handler {
             return;
         };
 
-        // A spoken chooser belongs to the voice channel; `/play` is checked by `ask_belongs_to`.
         let message = button.message.id;
-        let on_offer = player.has_ask(guild_id, message);
-        let spoken = player.ask_is_spoken(guild_id, message);
-        let may_answer = if spoken {
-            may_control(ctx, guild_id, button.user.id).await
-        } else {
-            player.ask_belongs_to(guild_id, message, button.user.id)
+        let owner = player.ask_owner(guild_id, message);
+        let may_answer = match owner {
+            Some(Owner::User(asker)) => asker == button.user.id,
+            Some(Owner::Voice) => may_control(ctx, guild_id, button.user.id).await,
+            None => false,
         };
-        if let Some(text) = chooser_refusal(on_offer, spoken, may_answer) {
+        if let Some(text) = chooser_refusal(owner, may_answer) {
             tracing::info!(
                 guild_id = %guild_id,
                 user = %button.user.id,
-                on_offer,
-                spoken,
+                ?owner,
                 "a song was chosen by someone who may not answer this question"
             );
-            // Expired, replaced or from before a restart: take it away so nobody presses it again.
-            let stale = (!on_offer).then_some(button.channel_id);
+            let channel_id = button.channel_id;
             answer_privately(ctx, button, text).await;
-            if let Some(channel_id) = stale {
+            // Expired, replaced or from before a restart: take it away so nobody presses it again.
+            if owner.is_none() {
                 drop_question(ctx, channel_id, message, guild_id).await;
             }
             return;
@@ -369,14 +366,14 @@ impl Handler {
 
         match asked {
             Asked::Song(index) => {
-                if let Err(e) = player
-                    .play_asked(ctx, &config, guild_id, message, index)
-                    .await
-                {
+                // Answered either way: a pick that fails is asked for again, not pressed again.
+                let (played, ()) = tokio::join!(
+                    player.play_asked(ctx, &config, guild_id, message, index),
+                    drop_question(ctx, button.channel_id, message, guild_id),
+                );
+                if let Err(e) = played {
                     tracing::warn!(guild_id = %guild_id, index, error = %format!("{e:#}"), "could not play that song");
                     follow_up(ctx, &button, &format!("I couldn't play that song: {e:#}")).await;
-                } else {
-                    drop_question(ctx, button.channel_id, button.message.id, guild_id).await;
                 }
             }
             Asked::Next => {
@@ -386,16 +383,13 @@ impl Handler {
             }
             Asked::Dismiss => {
                 player.dismiss_ask(guild_id, message);
-                drop_question(ctx, button.channel_id, button.message.id, guild_id).await;
+                drop_question(ctx, button.channel_id, message, guild_id).await;
             }
         }
     }
+
     /// Handles `/play <song>`: searches the catalog and posts a paged chooser.
-    async fn slash_play(
-        &self,
-        ctx: &Context,
-        command: serenity::model::application::CommandInteraction,
-    ) {
+    async fn slash_play(&self, ctx: &Context, command: CommandInteraction) {
         let Some(query) = typed_song(&command) else {
             reply(ctx, command, NOT_A_SEARCH).await;
             return;
@@ -405,12 +399,7 @@ impl Handler {
             return;
         };
         let Some((config, player)) = ready(ctx).await else {
-            reply(
-                ctx,
-                command,
-                "I'm still starting up — try again in a moment.",
-            )
-            .await;
+            reply(ctx, command, STARTING_UP).await;
             return;
         };
 
@@ -444,7 +433,11 @@ impl Handler {
 
         // A playlist or album link queues the whole thing.
         if let Some(url) = crate::playlist::playlist_url(&query) {
-            let text = match player.play_playlist(ctx, &config, guild_id, &url).await {
+            let ticket = player.ticket(guild_id);
+            let text = match player
+                .play_playlist(ctx, &config, guild_id, &url, ticket)
+                .await
+            {
                 Ok(queued) => queued.summary(),
                 Err(e) => {
                     tracing::warn!(guild_id = %guild_id, url = %url, error = %format!("{e:#}"), "could not queue a playlist");
@@ -457,31 +450,21 @@ impl Handler {
 
         // A single-video link plays directly; typed words are a search.
         if let Some(video_id) = crate::playlist::video_id(&query) {
-            match player
+            let played = player
                 .play_direct(ctx, &config, guild_id, &query, &video_id)
-                .await
-            {
+                .await;
+            let text = match played {
                 Ok((title, starting)) => {
-                    let text = if starting {
-                        format!("Playing **{title}**")
-                    } else {
-                        format!("Queued **{title}**")
-                    };
-                    let _ = command
-                        .edit_response(&ctx.http, EditInteractionResponse::new().content(text))
-                        .await;
+                    let title = dashboard::markdown_escape(&title);
+                    let done = if starting { "Playing" } else { "Queued" };
+                    format!("{done} **{title}**")
                 }
                 Err(e) => {
                     tracing::warn!(guild_id = %guild_id, query = %query, error = %format!("{e:#}"), "could not play direct video");
-                    let _ = command
-                        .edit_response(
-                            &ctx.http,
-                            EditInteractionResponse::new()
-                                .content(format!("Could not play that song: {e:#}")),
-                        )
-                        .await;
+                    format!("Could not play that song: {e:#}")
                 }
-            }
+            };
+            finish(ctx, &command, &text).await;
             return;
         }
 
@@ -492,31 +475,21 @@ impl Handler {
         tracing::info!(
             guild_id = %guild_id,
             query = %query,
-            found = searched.as_ref().ok(),
+            found = searched.as_ref().ok().map(|(found, _)| found),
             took_ms = started.elapsed().as_millis() as u64,
             "/play"
         );
         match searched {
-            Ok(found) => {
-                finish(
-                    ctx,
-                    &command,
-                    &format!(
-                        "Found {found} song{} for `{query}`. Pick one below.",
-                        if found == 1 { "" } else { "s" }
-                    ),
-                )
-                .await;
+            Ok((found, channel_id)) => {
+                let text = format!(
+                    "Found {found} song{} for `{query}`. Pick one in <#{channel_id}>.",
+                    if found == 1 { "" } else { "s" }
+                );
+                finish(ctx, &command, &text).await;
             }
             Err(e) => {
                 tracing::info!(guild_id = %guild_id, query = %query, error = %format!("{e:#}"), "/play could not answer");
-                // The post failed, not necessarily the search; don't report "nothing found".
-                finish(
-                    ctx,
-                    &command,
-                    &format!("I couldn't send those results: {e:#}"),
-                )
-                .await;
+                finish(ctx, &command, &format!("No luck: {e:#}")).await;
             }
         }
     }
@@ -532,38 +505,28 @@ impl Handler {
             .map(|s| s.trim().to_string())
             .unwrap_or_default();
 
-        if query.is_empty() {
-            let response = CreateInteractionResponse::Autocomplete(
-                CreateAutocompleteResponse::new().set_choices(Vec::new()),
-            );
-            let _ = command.create_response(&ctx.http, response).await;
-            return;
-        }
-
-        let Some((_config, player)) = ready(ctx).await else {
-            let response = CreateInteractionResponse::Autocomplete(
-                CreateAutocompleteResponse::new().set_choices(Vec::new()),
-            );
-            let _ = command.create_response(&ctx.http, response).await;
-            return;
+        // A link names its video already; searching for its text only finds strangers.
+        let is_link = crate::playlist::video_id(&query).is_some()
+            || crate::playlist::playlist_url(&query).is_some();
+        let tracks = match ready(ctx).await {
+            Some((_, player)) if !query.is_empty() && !is_link => {
+                tokio::time::timeout(Duration::from_millis(2500), player.autocomplete(&query))
+                    .await
+                    .unwrap_or_default()
+            }
+            _ => Vec::new(),
         };
 
-        let tracks = tokio::time::timeout(Duration::from_millis(2500), player.autocomplete(&query))
-            .await
-            .unwrap_or_default();
-
         let choices: Vec<AutocompleteChoice> = tracks
-            .into_iter()
-            .take(25)
-            .map(|track| {
-                let name = format_autocomplete_name(&track);
-                let value = if let Some(video_id) = &track.video_id {
-                    format!("https://youtu.be/{video_id}")
-                } else {
-                    format!("{} by {}", track.title, track.artist)
-                };
-                AutocompleteChoice::new(name, value)
+            .iter()
+            .filter_map(|track| {
+                let link = format!("https://youtu.be/{}", track.video_id.as_deref()?);
+                Some(AutocompleteChoice::new(
+                    format_autocomplete_name(track),
+                    link,
+                ))
             })
+            .take(25)
             .collect();
 
         let response = CreateInteractionResponse::Autocomplete(
@@ -586,12 +549,7 @@ impl Handler {
         }
         let lock = ctx.data.read().await.get::<ListenLockKey>().cloned();
         let Some(lock) = lock else {
-            reply(
-                ctx,
-                command,
-                "I'm still starting up — try again in a moment.",
-            )
-            .await;
+            reply(ctx, command, STARTING_UP).await;
             return;
         };
 
@@ -620,44 +578,29 @@ impl Handler {
     }
 
     /// Handles `/stop`, which leaves the voice channel as well as stopping.
-    async fn slash_stop(
-        &self,
-        ctx: &Context,
-        command: serenity::model::application::CommandInteraction,
-    ) {
-        if command.data.name != "stop" {
+    async fn slash_stop(&self, ctx: &Context, command: CommandInteraction) {
+        let Some(guild_id) = command.guild_id else {
+            reply(ctx, command, "This command must be used in a server.").await;
+            return;
+        };
+        if !may_control(ctx, guild_id, command.user.id).await {
+            reply(ctx, command, NOT_IN_VOICE).await;
             return;
         }
-
-        let response = match command.guild_id {
-            Some(guild_id) if may_control(ctx, guild_id, command.user.id).await => {
-                match VoiceService::from_ctx(ctx).await {
-                    Ok(service) => {
-                        let was_connected = service.manager.get(guild_id).is_some();
-                        // Clear the queue too, or the old song stays "current" and the next request waits behind it.
-                        if let Some(player) = ctx.data.read().await.get::<PlayerKey>().cloned() {
-                            player.release_duck(guild_id);
-                            player.stop(ctx, &service.config, guild_id).await;
-                        }
-                        match service.stop(guild_id).await {
-                            Ok(()) if was_connected => "Left the voice channel.".to_string(),
-                            Ok(()) => "I wasn't in a voice channel.".to_string(),
-                            Err(e) => format!("Failed to leave: {e}"),
-                        }
-                    }
-                    Err(e) => format!("Internal error: {e:#}"),
-                }
-            }
-            Some(_) => NOT_IN_VOICE.to_string(),
-            None => "This command must be used in a server.".to_string(),
-        };
-
-        let reply = CreateInteractionResponse::Message(
-            CreateInteractionResponseMessage::new().content(response),
-        );
-        if let Err(e) = command.create_response(&ctx.http, reply).await {
-            tracing::warn!("failed to respond to /stop: {e}");
+        // Defer first: stopping waits for the dashboard, which can exceed Discord's 3 s answer deadline.
+        if let Err(e) = command.defer(&ctx.http).await {
+            tracing::warn!(error = %format!("{e:#}"), "could not acknowledge /stop");
         }
+        let stopped = match VoiceService::from_ctx(ctx).await {
+            Ok(service) => service.stop(ctx, guild_id).await,
+            Err(e) => Err(e),
+        };
+        let text = match stopped {
+            Ok(true) => "Left the voice channel.".to_string(),
+            Ok(false) => "I wasn't in a voice channel.".to_string(),
+            Err(e) => format!("Failed to leave: {e:#}"),
+        };
+        finish(ctx, &command, &text).await;
     }
 
     /// Handles a dashboard button press, acknowledged at once to beat Discord's 3 s deadline.
@@ -687,11 +630,12 @@ impl Handler {
                 action = %action,
                 "a dashboard button was pressed from outside the voice channel"
             );
-            refuse(ctx, button).await;
+            answer_privately(ctx, button, NOT_IN_VOICE).await;
             return;
         }
         let Some((config, player)) = ready(ctx).await else {
             tracing::warn!("dashboard button pressed before the bot was ready");
+            answer_privately(ctx, button, STARTING_UP).await;
             return;
         };
         // Turned before the acknowledgement's round trip, which can reorder quick presses.
@@ -715,10 +659,7 @@ impl Handler {
         };
         match action {
             dashboard::ACTION_PAUSE | dashboard::ACTION_RESUME => {
-                match player
-                    .set_paused(guild_id, action == dashboard::ACTION_PAUSE)
-                    .await
-                {
+                match player.set_paused(guild_id, action == dashboard::ACTION_PAUSE) {
                     Some(true) => tracing::info!(guild_id = %guild_id, "paused"),
                     Some(false) => tracing::info!(guild_id = %guild_id, "resumed"),
                     None => tracing::info!(guild_id = %guild_id, "nothing to pause"),
@@ -818,9 +759,14 @@ fn typed_song(command: &CommandInteraction) -> Option<String> {
     (!query.is_empty()).then_some(query)
 }
 
+/// `text` within Discord's 2000 character limit, past which the whole message is refused.
+fn fitting(text: &str) -> String {
+    text.chars().take(2000).collect()
+}
+
 /// Replaces the "thinking…" of a deferred command with its answer.
 async fn finish(ctx: &Context, command: &CommandInteraction, text: &str) {
-    let edit = EditInteractionResponse::new().content(text);
+    let edit = EditInteractionResponse::new().content(fitting(text));
     if let Err(e) = command.edit_response(&ctx.http, edit).await {
         tracing::warn!(error = %format!("{e:#}"), "could not answer a deferred command");
     }
@@ -851,21 +797,13 @@ async fn reply(ctx: &Context, command: CommandInteraction, text: &str) {
     }
 }
 
-/// Tells one person, privately, that they cannot drive playback from here.
-async fn refuse(ctx: &Context, button: ComponentInteraction) {
-    answer_privately(ctx, button, NOT_IN_VOICE).await;
-}
-
-/// Why a chooser press may not be answered, or `None` when it may.
-fn chooser_refusal(on_offer: bool, spoken: bool, may_answer: bool) -> Option<&'static str> {
-    if !on_offer {
-        Some(NOT_ON_OFFER)
-    } else if may_answer {
-        None
-    } else if spoken {
-        Some(NOT_IN_VOICE)
-    } else {
-        Some(NOT_YOURS)
+/// Why a chooser press may not be answered, or `None` when it may; no owner means no longer on offer.
+fn chooser_refusal(owner: Option<Owner>, may_answer: bool) -> Option<&'static str> {
+    match owner {
+        None => Some(NOT_ON_OFFER),
+        Some(_) if may_answer => None,
+        Some(Owner::Voice) => Some(NOT_IN_VOICE),
+        Some(Owner::User(_)) => Some(NOT_YOURS),
     }
 }
 
@@ -884,7 +822,7 @@ async fn answer_privately(ctx: &Context, button: ComponentInteraction, text: &st
 /// The private message sent after a press was already acknowledged.
 fn private_follow_up(text: &str) -> CreateInteractionResponseFollowup {
     CreateInteractionResponseFollowup::new()
-        .content(text)
+        .content(fitting(text))
         .ephemeral(true)
 }
 
