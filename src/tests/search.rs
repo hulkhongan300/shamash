@@ -1219,3 +1219,51 @@ async fn ranks_a_live_search_against_the_catalog() {
         best.parts
     );
 }
+
+fn linked(title: &str, secs: f64) -> Target {
+    let track = CatalogTrack {
+        artist: "Pink Floyd".to_string(),
+        title: title.to_string(),
+        duration_secs: Some(secs),
+        popularity: None,
+        video_id: None,
+    };
+    Target::from_track(&track, vec![secs], &every_word(title))
+}
+
+fn upload(title: &str, secs: f64) -> Candidate {
+    Candidate {
+        title: Some(title.to_string()),
+        url: "https://www.youtube.com/watch?v=cuMuMnCRfqk".to_string(),
+        view_count: None,
+        duration: Some(secs),
+        channel: Some("Pink Floyd".to_string()),
+        id: None,
+    }
+}
+
+/// "Echoes" runs 23 minutes, past what an unknown upload may.
+#[test]
+fn a_song_known_to_be_long_is_not_taken_for_a_mix() {
+    let uploads = [upload("Echoes", 1412.0), upload("Full album", 2500.0)];
+    let choice = pick(&uploads, &linked("Echoes", 1411.0), 0.0);
+    assert_eq!(choice.ranked.len(), 1);
+    assert_eq!(choice.best().unwrap().candidate.title(), "Echoes");
+}
+
+/// A linked song's version is in brackets, which the scorer drops from the request.
+#[test]
+fn a_linked_remix_may_be_a_remix() {
+    let uploads = [upload("Money (Someone Remix)", 300.0)];
+    let choice = pick(&uploads, &linked("Money (Someone Remix)", 300.0), 0.0);
+    assert!(
+        choice
+            .best()
+            .is_some_and(|best| best.parts.penalties.is_empty())
+    );
+    assert!(
+        pick(&uploads, &linked("Money", 300.0), 0.0)
+            .best()
+            .is_none()
+    );
+}

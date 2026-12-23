@@ -1,5 +1,8 @@
 //! Links pasted into `/play` (video, playlist or album); also lists spoken albums.
 
+use crate::matcher;
+use crate::resolve::CatalogTrack;
+use crate::search::DURATION_TOLERANCE_SECS;
 use anyhow::Context as _;
 use std::time::Duration;
 use tokio::process::Command;
@@ -28,7 +31,7 @@ fn is_list_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
 }
 
-fn parse(text: &str) -> Option<reqwest::Url> {
+pub(crate) fn parse(text: &str) -> Option<reqwest::Url> {
     let url = reqwest::Url::parse(text.trim()).ok()?;
     matches!(url.scheme(), "http" | "https").then_some(url)
 }
@@ -80,23 +83,10 @@ pub fn playlist_url(text: &str) -> Option<String> {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct Track {
-    pub video_id: String,
-    pub title: String,
-    pub duration_secs: Option<f64>,
-    pub channel: Option<String>,
-}
-
-impl Track {
-    pub fn url(&self) -> String {
-        format!("https://www.youtube.com/watch?v={}", self.video_id)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
 pub struct Playlist {
     pub title: String,
-    pub tracks: Vec<Track>,
+    /// Those without a video id are searched for when their turn comes.
+    pub tracks: Vec<CatalogTrack>,
     /// Private, deleted, or id-less entries left out.
     pub unavailable: usize,
 }
@@ -142,15 +132,17 @@ fn parse_listing(json: &serde_json::Value) -> anyhow::Result<Playlist> {
             unavailable += 1;
             continue;
         }
-        tracks.push(Track {
-            video_id: id.to_string(),
-            title: title.to_string(),
-            duration_secs: entry.get("duration").and_then(|v| v.as_f64()),
-            channel: entry
+        tracks.push(CatalogTrack {
+            artist: entry
                 .get("channel")
                 .or_else(|| entry.get("uploader"))
                 .and_then(|v| v.as_str())
-                .map(str::to_string),
+                .unwrap_or("unknown channel")
+                .to_string(),
+            title: title.to_string(),
+            duration_secs: entry.get("duration").and_then(|v| v.as_f64()),
+            popularity: None,
+            video_id: Some(id.to_string()),
         });
     }
     let title = json
@@ -164,6 +156,22 @@ fn parse_listing(json: &serde_json::Value) -> anyhow::Result<Playlist> {
         tracks,
         unavailable,
     })
+}
+
+/// Gives each of `tracks` the video of the same recording in `found`: same title, closest running time.
+pub fn adopt_videos(tracks: &mut [CatalogTrack], found: &[CatalogTrack]) {
+    for track in tracks {
+        let title = matcher::normalize(&track.title);
+        track.video_id = found
+            .iter()
+            .filter(|video| matcher::normalize(&video.title) == title)
+            .filter_map(|video| {
+                let gap = (video.duration_secs? - track.duration_secs?).abs();
+                (gap <= DURATION_TOLERANCE_SECS).then_some((gap, video))
+            })
+            .min_by(|(a, _), (b, _)| a.total_cmp(b))
+            .and_then(|(_, video)| video.video_id.clone());
+    }
 }
 
 /// Tracks that fit the queue; cut from the end so an album starts at track one.

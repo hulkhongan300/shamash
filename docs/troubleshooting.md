@@ -65,6 +65,7 @@ up in conversation is a reason to change `WAKE_WORDS`.
 | The wrong song plays | Press **Wrong song** if the dashboard says it was remembered. Otherwise name the artist, and check `RUST_LOG=shamash=debug` for the scores |
 | The first request after startup is slow | The request model loads on the first wake word. Later requests are fast |
 | Requests take many seconds | The model is running on the CPU. Check the `backend=` in the startup log |
+| No Spotify link works | Spotify may have changed the page they are read from. `cargo test spotify -- --ignored` tells |
 | `/play` suggestions do not appear | Restart the bot so it re-registers the command, then reload Discord |
 | The build fails on `SPIRV-Headers` | Install the Vulkan packages, or drop the `vulkan` feature |
 

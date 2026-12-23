@@ -36,7 +36,7 @@ leaves the host.
   words play it straight away next time. See
   [Song memory](docs/usage.md#song-memory).
 - **`/play` with live suggestions.** Start typing and matching songs appear.
-  Links, playlists and albums work too.
+  YouTube and Spotify links work too, for songs, playlists and albums.
 - **Voice controls.** "Groovy, skip", "next song", "pause", "resume", "stop",
   "lock" and "unlock". See [Voice controls](docs/usage.md#voice-controls).
 - **`/lock` and `/unlock`.** Turn listening off without removing the bot.

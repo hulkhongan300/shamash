@@ -477,6 +477,12 @@ struct Coordination {
     generations: Generations,
 }
 
+/// The `/play` reply for one song.
+pub fn queued_reply(label: &str, starting: bool) -> String {
+    let done = if starting { "Playing" } else { "Queued" };
+    format!("{done} **{}**", dashboard::markdown_escape(label))
+}
+
 /// What `/play` did with a playlist link, for its reply.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlaylistQueued {
@@ -2040,6 +2046,68 @@ impl Player {
             .get(guild_id)
             .context("bot is not in a voice channel")?;
         let playlist = crate::playlist::list(url).await?;
+        self.play_listing(ctx, config, guild_id, playlist, ticket)
+            .await
+    }
+
+    /// Queues what a Spotify link names, found on YouTube; returns the `/play` reply.
+    pub async fn play_spotify(
+        self: &Arc<Self>,
+        ctx: &SerenityContext,
+        config: &Config,
+        guild_id: GuildId,
+        embed_url: &str,
+        ticket: u64,
+    ) -> anyhow::Result<String> {
+        use crate::spotify::Linked;
+        let listing = match crate::spotify::read(embed_url).await? {
+            Linked::Song(track) => {
+                let origin = crate::queue::Origin::Slash;
+                let (label, starting) = self
+                    .play_track(ctx, config, guild_id, &track, origin, ticket)
+                    .await?;
+                return Ok(queued_reply(&label, starting));
+            }
+            Linked::Album { artist, mut album } => {
+                self.find_album_videos(&artist, &mut album).await;
+                album
+            }
+            Linked::Playlist(playlist) => playlist,
+        };
+        let queued = self
+            .play_listing(ctx, config, guild_id, listing, ticket)
+            .await?;
+        Ok(queued.summary())
+    }
+
+    /// Takes the videos of `album` from its copy on YouTube Music; songs missing there are searched for later.
+    async fn find_album_videos(&self, artist: &str, album: &mut crate::playlist::Playlist) {
+        let query = format!("{} {artist}", album.title);
+        let releases = self.catalog.albums(&query).await;
+        let Some(release) = releases.iter().find(|release| {
+            matcher::same_song((artist, &album.title), (&release.artist, &release.title))
+        }) else {
+            tracing::info!(album = %query, "YouTube Music has no such album; searching for its songs one by one");
+            return;
+        };
+        match crate::playlist::list(&release.url()).await {
+            Ok(found) => crate::playlist::adopt_videos(&mut album.tracks, &found.tracks),
+            Err(e) => {
+                tracing::warn!(album = %query, error = %format!("{e:#}"), "could not list the album; searching for its songs one by one")
+            }
+        }
+    }
+
+    /// Queues every track of `playlist`: the first before returning, the rest in the background.
+    async fn play_listing(
+        self: &Arc<Self>,
+        ctx: &SerenityContext,
+        config: &Config,
+        guild_id: GuildId,
+        playlist: crate::playlist::Playlist,
+        ticket: u64,
+    ) -> anyhow::Result<PlaylistQueued> {
+        let origin = crate::queue::Origin::Playlist;
         anyhow::ensure!(
             !playlist.tracks.is_empty(),
             "{} has no tracks that can be played",
@@ -2061,7 +2129,10 @@ impl Player {
         let mut first = None;
         for track in tracks.by_ref() {
             anyhow::ensure!(!self.cancelled(guild_id, ticket), STOPPED);
-            match self.play_track(ctx, config, guild_id, &track, ticket).await {
+            match self
+                .play_track(ctx, config, guild_id, &track, origin, ticket)
+                .await
+            {
                 Ok(played) => {
                     first = Some(played);
                     break;
@@ -2073,7 +2144,7 @@ impl Player {
             }
         }
         let (first, starting) = first.context("none of its tracks could be played")?;
-        let rest: Vec<crate::playlist::Track> = tracks.collect();
+        let rest: Vec<resolve::CatalogTrack> = tracks.collect();
         let queued = 1 + rest.len();
         tracing::info!(guild_id = %guild_id, playlist = %playlist.title, listed, queued, "queuing a playlist");
 
@@ -2101,7 +2172,7 @@ impl Player {
         ctx: &SerenityContext,
         config: &Config,
         guild_id: GuildId,
-        rest: Vec<crate::playlist::Track>,
+        rest: Vec<resolve::CatalogTrack>,
         ticket: u64,
     ) {
         let total = rest.len();
@@ -2119,7 +2190,11 @@ impl Player {
                 tracing::info!(guild_id = %guild_id, added, total, "the queue filled up; the rest of the playlist is dropped");
                 return;
             }
-            match self.play_track(ctx, config, guild_id, &track, ticket).await {
+            let origin = crate::queue::Origin::Playlist;
+            match self
+                .play_track(ctx, config, guild_id, &track, origin, ticket)
+                .await
+            {
                 Ok(_) => added += 1,
                 Err(e) => {
                     tracing::warn!(guild_id = %guild_id, track = %track.title, error = %format!("{e:#}"), "a playlist track could not be played; going on to the next")
@@ -2129,22 +2204,19 @@ impl Player {
         tracing::info!(guild_id = %guild_id, added, total, "the rest of the playlist is queued");
     }
 
-    /// Downloads one playlist track and queues it; the track is the song, so nothing is searched.
+    /// Queues the song a link names; YouTube is only searched when the link did not name the video.
     async fn play_track(
         self: &Arc<Self>,
         ctx: &SerenityContext,
         config: &Config,
         guild_id: GuildId,
-        track: &crate::playlist::Track,
+        track: &resolve::CatalogTrack,
+        origin: crate::queue::Origin,
         ticket: u64,
     ) -> anyhow::Result<(String, bool)> {
-        let candidate = search::Candidate {
-            title: Some(track.title.clone()),
-            url: track.url(),
-            view_count: None,
-            duration: track.duration_secs,
-            channel: track.channel.clone(),
-            id: Some(track.video_id.clone()),
+        let offer = Offer::Song {
+            track: track.clone(),
+            requested: search::every_word(&track.title),
         };
         let timing = Timing::default();
         let played = self
@@ -2152,16 +2224,16 @@ impl Player {
                 ctx,
                 config,
                 guild_id,
-                Offer::Video(candidate),
+                offer,
                 Via {
                     said: None,
-                    origin: crate::queue::Origin::Playlist,
+                    origin,
                     ticket,
                 },
                 &timing,
             )
             .await;
-        timing.log("/play playlist track");
+        timing.log("/play linked track");
         played
     }
 

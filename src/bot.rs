@@ -132,12 +132,12 @@ fn commands() -> Vec<CreateCommand> {
         CreateCommand::new("unlock").description("Start listening for voice commands again"),
         CreateCommand::new("version").description("Show which build of the bot is running"),
         CreateCommand::new("play")
-            .description("Play a song, or a whole YouTube playlist or album from its link")
+            .description("Play a song, or a whole playlist or album from its YouTube or Spotify link")
             .add_option(
                 CreateCommandOption::new(
                     CommandOptionType::String,
                     "song",
-                    "Start typing to pick a song, or paste a YouTube video, playlist or album link",
+                    "Start typing to pick a song, or paste a YouTube or Spotify song, playlist or album link",
                 )
                 .required(true)
                 .max_length(200)
@@ -448,17 +448,27 @@ impl Handler {
             return;
         }
 
+        // A Spotify link names songs, which are then found on YouTube.
+        if let Some(url) = crate::spotify::embed_url(&query) {
+            let ticket = player.ticket(guild_id);
+            let text = player
+                .play_spotify(ctx, &config, guild_id, &url, ticket)
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::warn!(guild_id = %guild_id, url = %url, error = %format!("{e:#}"), "could not play a Spotify link");
+                    format!("I couldn't play that Spotify link: {e:#}")
+                });
+            finish(ctx, &command, &text).await;
+            return;
+        }
+
         // A single-video link plays directly; typed words are a search.
         if let Some(video_id) = crate::playlist::video_id(&query) {
             let played = player
                 .play_direct(ctx, &config, guild_id, &query, &video_id)
                 .await;
             let text = match played {
-                Ok((title, starting)) => {
-                    let title = dashboard::markdown_escape(&title);
-                    let done = if starting { "Playing" } else { "Queued" };
-                    format!("{done} **{title}**")
-                }
+                Ok((title, starting)) => crate::player::queued_reply(&title, starting),
                 Err(e) => {
                     tracing::warn!(guild_id = %guild_id, query = %query, error = %format!("{e:#}"), "could not play direct video");
                     format!("Could not play that song: {e:#}")
@@ -507,7 +517,8 @@ impl Handler {
 
         // A link names its video already; searching for its text only finds strangers.
         let is_link = crate::playlist::video_id(&query).is_some()
-            || crate::playlist::playlist_url(&query).is_some();
+            || crate::playlist::playlist_url(&query).is_some()
+            || crate::spotify::embed_url(&query).is_some();
         let tracks = match ready(ctx).await {
             Some((_, player)) if !query.is_empty() && !is_link => {
                 tokio::time::timeout(Duration::from_millis(2500), player.autocomplete(&query))
