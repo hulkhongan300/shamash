@@ -19,6 +19,7 @@ pub mod queue;
 pub mod resolve;
 pub mod search;
 pub mod segment;
+pub mod spotify;
 pub mod state;
 pub mod timing;
 pub mod transcriber;

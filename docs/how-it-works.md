@@ -115,6 +115,17 @@ either: "Dracula by Tame Impala" is the song, not the two-track single. Saying
 An album plays from its own playlist on YouTube Music, listed with `yt-dlp`
 and queued in order, the same way a pasted album link is.
 
+## Spotify links
+
+Spotify's audio cannot be streamed, so a link is only read for its titles,
+artists and running times, from the page Spotify serves for embedded players.
+That page needs no account, but it is not an official API and can change.
+
+An album is looked up in YouTube Music's album search, and each track takes the
+video there with the same title and a running time within four seconds. Songs
+the album lacks there, single songs and playlists are searched for on YouTube
+one at a time and ranked as described below.
+
 ## Choosing the upload
 
 Ranking YouTube results by views picks the official video when the album track

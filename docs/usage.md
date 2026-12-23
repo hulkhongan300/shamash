@@ -91,7 +91,7 @@ The wake word is `groovy` by default. Set `WAKE_WORDS` to change it.
 
 | Command | What it does |
 | --- | --- |
-| `/play <song>` | Suggests songs as you type and queues the one you pick. A pasted YouTube or YouTube Music link plays that video, and a playlist or album link queues all of it |
+| `/play <song>` | Suggests songs as you type and queues the one you pick. A pasted YouTube, YouTube Music or Spotify link plays that song, and a playlist or album link queues all of it |
 | `/lock` | Stops listening. The bot stays in the channel and keeps playing |
 | `/unlock` | Starts listening again |
 | `/stop` | Stops playback, clears the queue and leaves the voice channel |
@@ -124,6 +124,11 @@ Iuly Neamtu — Dracula (Frappula) (2:17)
 
   An album can be asked for by voice too (see [Albums](#albums)). A
   playlist only plays from its link.
+- **Paste a Spotify link** to a song, album or playlist. No Spotify account is
+  needed: the bot reads the titles from Spotify and plays the songs from
+  YouTube, so a song may now and then be another upload of it. Private
+  playlists, podcasts and `spotify.link` short links do not work. Open a short
+  link in a browser and paste the `open.spotify.com` address it leads to.
 - **Press Enter on your own text** without picking a suggestion, and the bot
   searches the catalog and replies with a numbered list, nine to a page:
 

@@ -75,13 +75,42 @@ fn a_listing_keeps_the_order_and_drops_what_cannot_play() {
     assert_eq!(playlist.unavailable, 2);
     let titles: Vec<_> = playlist.tracks.iter().map(|t| t.title.as_str()).collect();
     assert_eq!(titles, ["The Explanation", "Jocelyn Flores"]);
-    assert_eq!(playlist.tracks[1].channel.as_deref(), Some("XXXTENTACION"));
+    assert_eq!(playlist.tracks[1].artist, "XXXTENTACION");
 }
 
 #[test]
 fn a_single_video_is_not_a_playlist() {
     let json = serde_json::json!({"id": "cuMuMnCRfqk", "title": "Dracula"});
     assert!(parse_listing(&json).is_err());
+}
+
+fn track(title: &str, secs: f64, video_id: Option<&str>) -> CatalogTrack {
+    CatalogTrack {
+        artist: "Creedence Clearwater Revival".to_string(),
+        title: title.to_string(),
+        duration_secs: Some(secs),
+        popularity: None,
+        video_id: video_id.map(str::to_string),
+    }
+}
+
+#[test]
+fn an_album_track_takes_the_video_of_the_same_recording() {
+    let mut tracks = [
+        track("Commotion", 164.2, None),
+        track("Bad Moon Rising (Live In Berlin)", 128.0, None),
+        track("Broken Spoke Shuffle", 159.0, None),
+    ];
+    let found = [
+        track("Bad Moon Rising (Remastered 1985)", 140.0, Some("studio")),
+        track("Commotion (Mono)", 161.0, Some("mono")),
+        track("Commotion (Remastered 1985)", 165.0, Some("stereo")),
+        track("Wrote A Song For Everyone", 159.0, Some("other")),
+    ];
+    adopt_videos(&mut tracks, &found);
+    let ids: Vec<_> = tracks.iter().map(|t| t.video_id.as_deref()).collect();
+    // The live cut and the bonus track are not on that album, so they are searched for.
+    assert_eq!(ids, [Some("stereo"), None, None]);
 }
 
 #[test]

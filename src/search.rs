@@ -150,7 +150,14 @@ impl Candidate {
     /// Whether this is worth ranking against `target`; markers the request used don't count against it.
     fn is_song_for(&self, target: &Target) -> bool {
         let plausible_length = match self.duration {
-            Some(duration) => (MIN_DURATION_SECS..=MAX_DURATION_SECS).contains(&duration),
+            // A known length beats the usual bounds: some songs do run 20 minutes.
+            Some(duration) => {
+                (MIN_DURATION_SECS..=MAX_DURATION_SECS).contains(&duration)
+                    || target
+                        .durations
+                        .iter()
+                        .any(|wanted| (wanted - duration).abs() <= DURATION_TOLERANCE_SECS)
+            }
             // Unknown duration: let the other signals decide.
             None => true,
         };
@@ -198,6 +205,11 @@ impl Candidate {
 /// `text` if it has anything in it, otherwise `None`.
 fn non_empty(text: &str) -> Option<String> {
     (!text.trim().is_empty()).then(|| text.to_string())
+}
+
+/// `title` with its bracketed words in the open, as [`Target::requested`] is read without brackets.
+pub fn every_word(title: &str) -> String {
+    title.replace(['(', ')', '[', ']'], " ")
 }
 
 /// Text without spaces or punctuation, since channels may be `TameImpala` or `Tame Impala`.
