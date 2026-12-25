@@ -41,6 +41,8 @@ fn samples(duration: Duration) -> usize {
 pub enum Heard {
     /// Wake word heard mid-utterance; acknowledge now, the utterance follows.
     Wake { ssrc: Ssrc },
+    /// A request has probably ended: `audio` is what [`Heard::Utterance`] will carry if nothing more is said.
+    Pause { ssrc: Ssrc, audio: Vec<f32> },
     /// A finished utterance worth transcribing with the larger model.
     Utterance {
         ssrc: Ssrc,
@@ -207,6 +209,13 @@ impl WakeGate {
                         ..Progress::default()
                     }
                 }
+                // Only a request is certain to reach the larger model.
+                Segment::Paused => {
+                    if speaker.now.woke || speaker.now.armed || self.armed.is_armed(ssrc) {
+                        let audio = speaker.segmenter.trimmed().to_vec();
+                        steps.push(Step::Heard(Heard::Pause { ssrc, audio }));
+                    }
+                }
                 Segment::Ended(utterance) => {
                     steps.push(ended(&self.armed, ssrc, &speaker.now, utterance));
                 }
@@ -365,6 +374,44 @@ pub async fn run_wake_gate(
     }
 }
 
+/// Transcriptions begun at a pause, so the words are ready when the utterance ends.
+#[derive(Default)]
+pub struct Early(Mutex<HashMap<Ssrc, (Vec<f32>, Transcribing)>>);
+
+type Transcribing = tokio::task::JoinHandle<anyhow::Result<String>>;
+
+impl Early {
+    /// Starts on `audio`, replacing whatever `ssrc` had started.
+    pub fn start(&self, models: &Arc<BigModels>, ssrc: Ssrc, audio: Vec<f32>) {
+        let task = models.transcribing(audio.clone());
+        self.lock().insert(ssrc, (audio, task));
+    }
+
+    /// The words of `audio`: the run already begun on exactly this audio, else a new one.
+    pub async fn transcribe(
+        &self,
+        models: &Arc<BigModels>,
+        ssrc: Ssrc,
+        audio: Vec<f32>,
+    ) -> anyhow::Result<String> {
+        let begun = {
+            let mut all = self.lock();
+            match all.get(&ssrc) {
+                Some((heard, _)) if *heard == audio => all.remove(&ssrc),
+                _ => None,
+            }
+        };
+        match begun {
+            Some((_, task)) => task.await?,
+            None => models.transcribing(audio).await?,
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<Ssrc, (Vec<f32>, Transcribing)>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 /// The larger model, loaded on first wake word then kept; the load blocks.
 pub struct BigModels {
     engine: AsrEngine,
@@ -406,6 +453,16 @@ impl BigModels {
         };
         *slot = Some(Arc::clone(&transcriber));
         Ok(transcriber)
+    }
+
+    /// Loads if need be and transcribes, off the async threads.
+    fn transcribing(self: &Arc<Self>, audio: Vec<f32>) -> Transcribing {
+        let models = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            models
+                .get_or_load()
+                .and_then(|model| model.transcribe(&audio))
+        })
     }
 
     /// Whether the weights are in memory already.

@@ -29,7 +29,7 @@ pub(crate) fn quiet(frames: usize) -> Vec<f32> {
 fn ended(events: Vec<Segment>) -> Option<Vec<f32>> {
     events.into_iter().find_map(|e| match e {
         Segment::Ended(audio) => Some(audio),
-        Segment::Started => None,
+        Segment::Started | Segment::Paused => None,
     })
 }
 
@@ -46,9 +46,25 @@ fn speech_starts_after_the_onset_and_ends_after_the_hangover() {
     assert!(s.push(&voice(ONSET_FRAMES - 1)).is_empty());
     assert_eq!(s.push(&voice(1)), vec![Segment::Started]);
     assert!(s.push(&voice(20)).is_empty());
-    assert!(s.push(&quiet(HANGOVER_FRAMES - 1)).is_empty());
+    assert!(s.push(&quiet(PAUSE_FRAMES - 1)).is_empty());
+    assert_eq!(s.push(&quiet(1)), vec![Segment::Paused]);
+    assert!(
+        s.push(&quiet(HANGOVER_FRAMES - PAUSE_FRAMES - 1))
+            .is_empty()
+    );
     assert!(ended(s.push(&quiet(1))).is_some());
     assert!(!s.in_speech());
+}
+
+/// Words transcribed at the pause stand for the utterance only if the audio is the same.
+#[test]
+fn what_is_there_at_the_pause_is_what_ends() {
+    let mut s = segmenter();
+    s.push(&voice(20));
+    assert_eq!(s.push(&quiet(PAUSE_FRAMES)), vec![Segment::Paused]);
+    let at_pause = s.trimmed().to_vec();
+    let audio = ended(s.push(&quiet(HANGOVER_FRAMES))).expect("an utterance");
+    assert_eq!(audio, at_pause);
 }
 
 /// Quiet audio inside an utterance must stay in it.

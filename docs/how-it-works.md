@@ -53,6 +53,11 @@ While someone talks, the small wake model checks the last two seconds every
 model when the speaker stops, so the request is transcribed in one piece, wake
 word included.
 
+An utterance ends after 640 ms of silence, but the large model starts after
+256 ms. If nothing more is said, it has heard exactly what it would have, so the
+words are ready about 0.4 s sooner. If the speaker carries on, that run is
+thrown away and the whole utterance is transcribed again.
+
 Only the wake word followed by a way to ask for a song counts ("play", "could
 you play", "put on"), so "that's so groovy" plays no tone and leaves the music
 alone. Both models are checked by sound, not spelling: the small one spells
@@ -119,7 +124,8 @@ and queued in order, the same way a pasted album link is.
 
 Spotify's audio cannot be streamed, so a link is only read for its titles,
 artists and running times, from the page Spotify serves for embedded players.
-That page needs no account, but it is not an official API and can change.
+That page needs no account, but it is not an official API and can change. A
+`spotify.link` short link is followed first, to the page that names the real one.
 
 An album is looked up in YouTube Music's album search, and each track takes the
 video there with the same title and a running time within four seconds. Songs
