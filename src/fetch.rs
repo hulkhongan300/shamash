@@ -6,6 +6,8 @@ use anyhow::Context;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, RANGE};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
@@ -402,7 +404,8 @@ pub async fn save(
         return Ok(there);
     }
     // Write then rename, so nobody sees a half-written file.
-    let part = cache.with_extension("part");
+    static SAVES: AtomicU64 = AtomicU64::new(0);
+    let part = cache.with_extension(format!("{}.part", SAVES.fetch_add(1, Ordering::Relaxed)));
     match fetch_to_file(stream, &part).await {
         Ok(()) => {
             tokio::fs::rename(&part, cache)
@@ -461,12 +464,21 @@ async fn fetch_to_file(stream: &Streamable, dest: &Path) -> anyhow::Result<()> {
         .with_context(|| format!("could not write {}", dest.display()))
 }
 
-/// The http client every direct request goes through.
-fn client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .build()
-        .unwrap_or_default()
+/// How long an audio connection may take to open, or send nothing, before it counts as dead.
+const STALL_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The one client all audio goes through, songbird's included, so connections are reused and none can stall for ever.
+pub fn client() -> reqwest::Client {
+    static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+        reqwest::Client::builder()
+            .user_agent(USER_AGENT)
+            .connect_timeout(STALL_TIMEOUT)
+            // Per read, so a paused song is not timed: songbird resumes a read that fails.
+            .read_timeout(STALL_TIMEOUT)
+            .build()
+            .unwrap_or_default()
+    });
+    CLIENT.clone()
 }
 
 /// The audio at `path`, if there is any worth reading.

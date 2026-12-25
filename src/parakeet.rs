@@ -2,8 +2,9 @@ use crate::transcriber::Transcriber;
 use anyhow::Context as _;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+use tokio::process::Command;
 
 /// Transcribes via the Handy app's headless batch mode, which owns the model and backend.
 pub struct HandyTranscriber {
@@ -11,7 +12,11 @@ pub struct HandyTranscriber {
     model: String,
     /// One Handy process per utterance at a time.
     lock: std::sync::Mutex<()>,
+    timeout: Duration,
 }
+
+/// Longer than an utterance takes, model load included; a stuck app must not wedge listening.
+const HANDY_TIMEOUT: Duration = Duration::from_secs(60);
 
 impl HandyTranscriber {
     pub fn new(model: &str) -> Self {
@@ -19,6 +24,7 @@ impl HandyTranscriber {
             program: "handy".to_string(),
             model: model.to_string(),
             lock: std::sync::Mutex::new(()),
+            timeout: HANDY_TIMEOUT,
         }
     }
 }
@@ -35,13 +41,21 @@ struct HandyOutput {
 
 impl HandyTranscriber {
     fn run(&self, wav_path: &Path) -> anyhow::Result<HandyOutput> {
-        let output = Command::new(&self.program)
+        let mut command = Command::new(&self.program);
+        command
             .arg("--transcribe-file")
             .arg(wav_path)
             .arg("--json")
             .arg("--model")
             .arg(&self.model)
-            .output()
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
+        // Its own runtime, as this is called from a blocking thread; dropping the future kills the child.
+        let output = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async { tokio::time::timeout(self.timeout, command.output()).await })
+            .map_err(|_| anyhow::anyhow!("'{}' took longer than {:?}", self.program, self.timeout))?
             .map_err(|e| {
                 if e.kind() == std::io::ErrorKind::NotFound {
                     anyhow::anyhow!(

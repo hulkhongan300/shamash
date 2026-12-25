@@ -41,6 +41,12 @@ pub async fn start(config: Config) -> anyhow::Result<()> {
         &config.wake_model,
         config.asr_language.as_deref(),
     )?;
+    // The first run compiles shaders: paid now, not by the first wake word.
+    if config.asr_engine == AsrEngine::Direct
+        && let Err(e) = wake_model.transcribe(&[0.0; crate::segment::SAMPLE_RATE])
+    {
+        tracing::warn!(error = %format!("{e:#}"), "could not warm up the wake model");
+    }
     let big_models = Arc::new(BigModels::new(
         config.asr_engine,
         &config.request_model,
@@ -449,13 +455,13 @@ impl Handler {
         }
 
         // A Spotify link names songs, which are then found on YouTube.
-        if let Some(url) = crate::spotify::embed_url(&query) {
+        if crate::spotify::is_link(&query) {
             let ticket = player.ticket(guild_id);
             let text = player
-                .play_spotify(ctx, &config, guild_id, &url, ticket)
+                .play_spotify(ctx, &config, guild_id, &query, ticket)
                 .await
                 .unwrap_or_else(|e| {
-                    tracing::warn!(guild_id = %guild_id, url = %url, error = %format!("{e:#}"), "could not play a Spotify link");
+                    tracing::warn!(guild_id = %guild_id, url = %query, error = %format!("{e:#}"), "could not play a Spotify link");
                     format!("I couldn't play that Spotify link: {e:#}")
                 });
             finish(ctx, &command, &text).await;
@@ -518,7 +524,7 @@ impl Handler {
         // A link names its video already; searching for its text only finds strangers.
         let is_link = crate::playlist::video_id(&query).is_some()
             || crate::playlist::playlist_url(&query).is_some()
-            || crate::spotify::embed_url(&query).is_some();
+            || crate::spotify::is_link(&query);
         let tracks = match ready(ctx).await {
             Some((_, player)) if !query.is_empty() && !is_link => {
                 tokio::time::timeout(Duration::from_millis(2500), player.autocomplete(&query))

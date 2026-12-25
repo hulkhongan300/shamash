@@ -156,6 +156,30 @@ async fn a_stream_download_that_stalls_gives_up() {
     assert!(matches!(result, Ok(Err(_))), "{result:?}");
 }
 
+/// Songbird reads with this client: a stream that goes quiet must error, or the queue hangs on it.
+#[tokio::test]
+async fn the_shared_client_gives_up_on_a_stalled_stream() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let url = format!("http://{}/", listener.local_addr().expect("addr"));
+    tokio::spawn(async move {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        let mut request = [0u8; 1024];
+        let _ = socket.read(&mut request).await;
+        let _ = socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n")
+            .await;
+        std::future::pending::<()>().await;
+    });
+    let mut response = client().get(url).send().await.expect("headers");
+    // Paused only now, so the clock cannot run ahead of the connection.
+    tokio::time::pause();
+    let chunk = tokio::time::timeout(STALL_TIMEOUT * 2, response.chunk()).await;
+    let error = chunk.expect("the client has its own timeout").unwrap_err();
+    assert!(error.is_timeout(), "{error:?}");
+}
+
 /// A silent connection must hit the budget and fall back, not hang.
 #[tokio::test]
 async fn a_stream_that_stalls_falls_back_to_the_file() {

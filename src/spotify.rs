@@ -8,6 +8,8 @@ use std::time::Duration;
 
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
+const NOT_PLAYABLE: &str = "only Spotify song, album and playlist links can be played";
+
 const PAGE_CHANGED: &str = "Spotify's page is not laid out as expected, so the link can't be read";
 
 /// What a Spotify link names.
@@ -16,6 +18,16 @@ pub enum Linked {
     Song(CatalogTrack),
     Album { artist: String, album: Playlist },
     Playlist(Playlist),
+}
+
+/// Short share links, which lead to a page naming the real one.
+const SHORT_HOSTS: [&str; 2] = ["spotify.link", "spotify.app.link"];
+
+/// Whether `text` is a link to Spotify, playable or not: never words to search YouTube for.
+pub fn is_link(text: &str) -> bool {
+    playlist::parse(text)
+        .and_then(|url| url.host_str().map(str::to_string))
+        .is_some_and(|host| host == "open.spotify.com" || SHORT_HOSTS.contains(&host.as_str()))
 }
 
 /// The embed page of a Spotify song, album or playlist link.
@@ -34,10 +46,25 @@ pub fn embed_url(text: &str) -> Option<String> {
     (known && is_id).then(|| format!("https://open.spotify.com/embed/{kind}/{id}"))
 }
 
-/// Reads an [`embed_url`]; needs no account.
+/// Reads a Spotify song, album or playlist link, short or long; needs no account.
 /// shortcut: the page lists a playlist's first 100 songs, enough until `MAX_QUEUE` passes that.
-pub async fn read(url: &str) -> anyhow::Result<Linked> {
-    let page = reqwest::Client::builder()
+pub async fn read(link: &str) -> anyhow::Result<Linked> {
+    let url = match embed_url(link) {
+        Some(url) => url,
+        None => {
+            let short = playlist::parse(link)
+                .filter(|url| url.host_str().is_some_and(|h| SHORT_HOSTS.contains(&h)))
+                .context(NOT_PLAYABLE)?;
+            linked_url(&page(short.as_str()).await?).context(NOT_PLAYABLE)?
+        }
+    };
+    parse_page(&page(&url).await?)
+}
+
+/// The text of a Spotify page.
+async fn page(url: &str) -> anyhow::Result<String> {
+    // A browser's User-Agent gets a script instead of the redirect from a short link.
+    reqwest::Client::builder()
         .user_agent(crate::config::HTTP_USER_AGENT)
         .timeout(READ_TIMEOUT)
         .build()?
@@ -48,8 +75,16 @@ pub async fn read(url: &str) -> anyhow::Result<Linked> {
         .context("Spotify did not answer")?
         .text()
         .await
-        .context("Spotify's answer was cut off")?;
-    parse_page(&page)
+        .context("Spotify's answer was cut off")
+}
+
+/// The embed page of the first song, album or playlist a short link's page names.
+fn linked_url(page: &str) -> Option<String> {
+    page.match_indices("https://open.spotify.com/")
+        .find_map(|(at, _)| {
+            let end = page[at..].find(['"', '\'', '<', '?', '&', '\\', ' ']);
+            embed_url(&page[at..at + end.unwrap_or(page.len() - at)])
+        })
 }
 
 fn parse_page(page: &str) -> anyhow::Result<Linked> {

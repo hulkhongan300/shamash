@@ -2056,11 +2056,11 @@ impl Player {
         ctx: &SerenityContext,
         config: &Config,
         guild_id: GuildId,
-        embed_url: &str,
+        link: &str,
         ticket: u64,
     ) -> anyhow::Result<String> {
         use crate::spotify::Linked;
-        let listing = match crate::spotify::read(embed_url).await? {
+        let listing = match crate::spotify::read(link).await? {
             Linked::Song(track) => {
                 let origin = crate::queue::Origin::Slash;
                 let (label, starting) = self
@@ -2534,7 +2534,7 @@ async fn start_track(
             ..
         } => {
             let mut request =
-                HttpRequest::new_with_headers(reqwest::Client::new(), url.clone(), headers.clone());
+                HttpRequest::new_with_headers(fetch::client(), url.clone(), headers.clone());
             // YouTube serves this URL only for a closed range, which songbird needs a length for.
             request.content_length = Some(*length);
             (Input::from(request), "stream")

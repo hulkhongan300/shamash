@@ -122,14 +122,43 @@ fn a_dead_link_and_a_changed_page_say_which_they_are() {
     }
 }
 
+#[test]
+fn every_spotify_link_is_kept_from_the_youtube_search() {
+    for link in [
+        "https://spotify.link/hRkBrwub9xb".to_string(),
+        "https://spotify.app.link/hRkBrwub9xb".to_string(),
+        format!("https://open.spotify.com/artist/{ID}"),
+        format!("https://open.spotify.com/track/{ID}"),
+    ] {
+        assert!(is_link(&link), "{link}");
+    }
+    for text in [
+        "spotify.link",
+        "play spotify",
+        "https://youtu.be/dQw4w9WgXcQ",
+    ] {
+        assert!(!is_link(text), "{text}");
+    }
+}
+
+#[test]
+fn a_short_links_page_names_the_song() {
+    let embed = format!("https://open.spotify.com/embed/track/{ID}");
+    let page = format!(
+        "<a href=\"https://open.spotify.com/\">home</a>\
+         <script>go(\"https://open.spotify.com/track/{ID}?si=abc\")</script>"
+    );
+    assert_eq!(linked_url(&page), Some(embed));
+    assert_eq!(linked_url("<a href=\"https://open.spotify.com/\">"), None);
+}
+
 /// Catches Spotify changing the page.
 #[tokio::test]
 #[ignore = "needs the network"]
 async fn the_live_pages_are_still_readable() {
-    let read = async |path: &str| {
-        let url = embed_url(&format!("https://open.spotify.com/{path}")).expect("a link");
-        super::read(&url).await
-    };
+    let read = async |path: &str| super::read(&format!("https://open.spotify.com/{path}")).await;
+    let short = super::read("https://spotify.link/hRkBrwub9xb").await;
+    assert!(matches!(short.unwrap(), Linked::Song(_)));
     let (song, album, playlist, dead) = tokio::join!(
         read("track/3n3Ppam7vgaVa1iaRUc9Lp"),
         read("album/4m2880jivSbbyEGAKfITCa"),
