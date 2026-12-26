@@ -2,7 +2,8 @@
 
 Runs the published image on a Linux machine with Docker and keeps it current:
 every merge to `main` builds `ghcr.io/hulkhongan300/shamash:main` on GitHub,
-and this machine pulls it within about five minutes and restarts the bot.
+and this machine pulls it within about five minutes and restarts the bot. While
+a song is playing, paused or queued, the restart waits for the music to end.
 Nothing on the machine has to be reachable from outside. Its CPU needs AVX2:
 `grep avx2 /proc/cpuinfo` must print something.
 
@@ -13,7 +14,7 @@ change ──► pull request ──► checks on GitHub
                                    │
                    ghcr.io/…/shamash:main is published
                                    │
-         shamash-update.timer pulls it, restarts the bot (≤ 5 min)
+         shamash-update.timer pulls it (≤ 5 min), restarts the bot once the music ends
 ```
 
 ## Install
@@ -39,7 +40,8 @@ Without a GPU, delete the two `devices` lines from `/opt/shamash/compose.yaml`.
 | --- | --- |
 | See what the updater did | `journalctl -u shamash-update -n 20` |
 | Watch the bot | `sudo docker compose -f /opt/shamash/compose.yaml logs -f` |
-| Update right now | `sudo systemctl start shamash-update` |
+| Update right now, unless a song is playing | `sudo systemctl start shamash-update` |
+| Update even mid-song | `sudo docker compose -f /opt/shamash/compose.yaml up -d --pull always` |
 | Pause updates | `sudo systemctl stop shamash-update.timer` |
 | Stay on one version | set `SHAMASH_TAG=<tag>` in `/opt/shamash/.env` |
 | Change settings | edit `/opt/shamash/.env`, then `sudo systemctl start shamash-update` |
