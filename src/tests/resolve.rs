@@ -626,3 +626,35 @@ async fn the_live_ytmusic_search_still_answers() {
         "the official Tame Impala track is missing"
     );
 }
+
+/// Back-to-back requests: the second must not wait two seconds for tokens it does not need.
+#[tokio::test(start_paused = true)]
+async fn queries_the_limit_holds_up_are_sent_only_when_needed() {
+    struct Counting(Arc<std::sync::atomic::AtomicUsize>);
+    #[async_trait]
+    impl CatalogProvider for Counting {
+        fn name(&self) -> &'static str {
+            "counting"
+        }
+        fn rate(&self) -> Rate {
+            Rate::new(2.0, 1.0)
+        }
+        async fn search(&self, _q: &CatalogQuery) -> Result<Vec<CatalogTrack>, ProviderError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(vec![track("Tame Impala", "Dracula", Some(205.0))])
+        }
+    }
+    let target = target(Some("dracula"), Some("tame impala"));
+    for (settled, waits) in [(true, false), (false, true)] {
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let catalog = Catalog::with_budget(vec![Box::new(Counting(asked.clone()))], 10_000);
+        let planned = catalog.plan(&target).len();
+        assert!(planned > 2, "the plan must outgrow the burst: {planned}");
+        let started = TokioInstant::now();
+        let hits = catalog.hits_until(&target, Some(&|_| settled)).await;
+        assert_eq!(hits.len(), 1);
+        let asked = asked.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(asked, if settled { 1 } else { planned });
+        assert_eq!(started.elapsed() > Duration::from_millis(500), waits);
+    }
+}

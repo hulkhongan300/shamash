@@ -1288,7 +1288,12 @@ impl Player {
             .commit(guild_id, &queue, song, ticket, timing)
             .await
         {
-            Commit::Played { starting } => Ok(Outcome::Played { starting }),
+            Commit::Played { starting } => {
+                if !starting {
+                    self.prefetch_queued(guild_id);
+                }
+                Ok(Outcome::Played { starting })
+            }
             Commit::Cancelled => Ok(Outcome::Cancelled),
             Commit::QueueFull => Err(full()),
         }
@@ -1532,6 +1537,7 @@ impl Player {
             }
             self.follow_when_finished(ctx, config, guild_id, &handle, advanced.generation);
             self.tracks.set(guild_id, handle);
+            self.prefetch_next(guild_id);
         }
         // Discord can be slow, and Skip and Stop wait on this lock.
         drop(playback);
@@ -1543,6 +1549,32 @@ impl Player {
             );
             self.report(ctx, config, guild_id, title, &failure).await;
         }
+    }
+
+    /// Downloads the song after this one in the background.
+    fn prefetch_next(&self, guild_id: GuildId) {
+        let queue = self.queues.get(guild_id);
+        let Some(next) = queue.pending_songs().into_iter().next() else {
+            return;
+        };
+        let in_use = queue.in_use();
+        tokio::spawn(async move {
+            if let Err(e) = fetch::prefetch(&next.source, &next.url, &in_use).await {
+                tracing::debug!(title = %next.title, error = %format!("{e:#}"), "could not fetch the next song early");
+            }
+        });
+    }
+
+    /// [`Self::prefetch_next`] for a song just queued, if it is the next one.
+    fn prefetch_queued(&self, guild_id: GuildId) {
+        if self.queues.get(guild_id).pending() == 1 {
+            self.prefetch_next(guild_id);
+        }
+    }
+
+    /// Opens the connections a request will need, while it is still being said.
+    pub async fn warm_up(&self) {
+        tokio::join!(self.catalog.warm_up(), crate::youtube::warm_up());
     }
 
     /// Lets a quick skip count against the phrase that recalled the song.
@@ -2003,7 +2035,10 @@ impl Player {
         };
         if starting {
             self.start_if_idle(ctx, config, guild_id, timing).await;
-        } else if via.origin != crate::queue::Origin::Playlist {
+        } else {
+            self.prefetch_queued(guild_id);
+        }
+        if !starting && via.origin != crate::queue::Origin::Playlist {
             // A playlist redraws once, when all of it is in: Discord limits edits.
             self.move_dashboard_down(ctx, config, guild_id).await;
         }
@@ -2056,11 +2091,11 @@ impl Player {
         ctx: &SerenityContext,
         config: &Config,
         guild_id: GuildId,
-        embed_url: &str,
+        link: &str,
         ticket: u64,
     ) -> anyhow::Result<String> {
         use crate::spotify::Linked;
-        let listing = match crate::spotify::read(embed_url).await? {
+        let listing = match crate::spotify::read(link).await? {
             Linked::Song(track) => {
                 let origin = crate::queue::Origin::Slash;
                 let (label, starting) = self
@@ -2161,7 +2196,7 @@ impl Player {
             first,
             starting,
             queued,
-            left_out: listed - room,
+            left_out: listed - room + playlist.unread,
             unavailable: playlist.unavailable + unplayable,
         })
     }
@@ -2214,11 +2249,42 @@ impl Player {
         origin: crate::queue::Origin,
         ticket: u64,
     ) -> anyhow::Result<(String, bool)> {
-        let offer = Offer::Song {
-            track: track.clone(),
-            requested: search::every_word(&track.title),
-        };
         let timing = Timing::default();
+        let mut track = track.clone();
+        if track.video_id.is_none() {
+            // The catalog first: a plain search can rank a duet as long as the song above the song.
+            let query = format!("{} {}", track.artist, track.title);
+            let songs = timing.stage("catalog.recording", self.catalog.songs(&query));
+            track.video_id = crate::playlist::find_recording(&track, songs.await);
+        }
+        let requested = search::every_word(&track.title);
+        let offer = if track.video_id.is_some() {
+            Offer::Song { track, requested }
+        } else {
+            tracing::info!(track = %track.label(), "not in the catalog, so YouTube is searched");
+            let label = track.label();
+            let resolved = search::Resolved::Track {
+                durations: track.duration_secs.into_iter().collect(),
+                track,
+            };
+            let choice = search::find_video(
+                &resolved,
+                &requested,
+                &search::YoutubeSearch,
+                config.search_candidates,
+                config.match_threshold,
+                &timing,
+            )
+            .await?;
+            // Nobody picked this upload, so a poor match is an error and not another song.
+            let best = choice.best().filter(|_| choice.confident);
+            let best = best.with_context(|| {
+                format!(
+                    "YouTube has no sure match for {label}; type its name after /play to choose one"
+                )
+            })?;
+            Offer::Video(best.candidate.clone())
+        };
         let played = self
             .play_offer(
                 ctx,
@@ -2534,7 +2600,7 @@ async fn start_track(
             ..
         } => {
             let mut request =
-                HttpRequest::new_with_headers(reqwest::Client::new(), url.clone(), headers.clone());
+                HttpRequest::new_with_headers(fetch::client(), url.clone(), headers.clone());
             // YouTube serves this URL only for a closed range, which songbird needs a length for.
             request.content_length = Some(*length);
             (Input::from(request), "stream")

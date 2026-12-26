@@ -156,6 +156,30 @@ async fn a_stream_download_that_stalls_gives_up() {
     assert!(matches!(result, Ok(Err(_))), "{result:?}");
 }
 
+/// Songbird reads with this client: a stream that goes quiet must error, or the queue hangs on it.
+#[tokio::test]
+async fn the_shared_client_gives_up_on_a_stalled_stream() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let url = format!("http://{}/", listener.local_addr().expect("addr"));
+    tokio::spawn(async move {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        let mut request = [0u8; 1024];
+        let _ = socket.read(&mut request).await;
+        let _ = socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n")
+            .await;
+        std::future::pending::<()>().await;
+    });
+    let mut response = client().get(url).send().await.expect("headers");
+    // Paused only now, so the clock cannot run ahead of the connection.
+    tokio::time::pause();
+    let chunk = tokio::time::timeout(STALL_TIMEOUT * 2, response.chunk()).await;
+    let error = chunk.expect("the client has its own timeout").unwrap_err();
+    assert!(error.is_timeout(), "{error:?}");
+}
+
 /// A silent connection must hit the budget and fall back, not hang.
 #[tokio::test]
 async fn a_stream_that_stalls_falls_back_to_the_file() {
@@ -823,4 +847,42 @@ async fn fetches_audio_the_decoder_accepts() {
         probed.format.next_packet().is_ok(),
         "packets must be readable"
     );
+}
+
+/// The next song is on disk before its turn, so starting it asks nobody.
+#[tokio::test]
+async fn a_prefetched_song_plays_from_its_file() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let url = format!("http://{}/", listener.local_addr().expect("addr"));
+    let served = tokio::spawn(async move {
+        // One request to check the link, one to save it.
+        for _ in 0..2 {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut request = [0u8; 1024];
+            let _ = socket.read(&mut request).await;
+            let mut answer = serves("200 OK", AUDIO);
+            let end = answer.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            answer.splice(end..end, *b"\r\nConnection: close");
+            let _ = socket.write_all(&answer).await;
+        }
+    });
+    let dir = std::env::temp_dir().join("shamash-prefetch-test");
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    tokio::fs::create_dir_all(&dir).await.expect("create dir");
+    let cache = dir.join("abc.m4a");
+    let source = Source::Stream {
+        url,
+        headers: HeaderMap::new(),
+        length: AUDIO.len() as u64,
+        cache: cache.clone(),
+    };
+    prefetch(&source, "https://youtu.be/abc", &[])
+        .await
+        .expect("prefetch");
+    served.await.expect("both requests came");
+
+    // The server is gone by now.
+    let playing = resolve(&source, "https://youtu.be/abc", &[], &Timing::default()).await;
+    assert_eq!(playing.expect("resolve"), Source::File(cache.clone()));
+    assert_eq!(tokio::fs::read(&cache).await.expect("read"), AUDIO);
 }

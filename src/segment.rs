@@ -25,6 +25,10 @@ const TAIL_SAMPLES: usize = SAMPLE_RATE / 4;
 /// 15 s cap; longer speech continues as a new utterance.
 const MAX_SAMPLES: usize = SAMPLE_RATE * 15;
 
+/// 256 ms of silence: from here the utterance as it stands is what [`Segment::Ended`] will hand over.
+const PAUSE_FRAMES: usize = 16;
+const _: () = assert!(PAUSE_FRAMES * VAD_FRAME >= TAIL_SAMPLES);
+
 /// Utterances with fewer voiced frames (96 ms) are dropped.
 const MIN_VOICED_FRAMES: usize = 6;
 
@@ -51,6 +55,8 @@ impl VoiceDetector for Earshot {
 #[derive(Debug, PartialEq)]
 pub enum Segment {
     Started,
+    /// Silent long enough that it has probably ended; see [`Segmenter::trimmed`].
+    Paused,
     /// The whole utterance.
     Ended(Vec<f32>),
 }
@@ -92,6 +98,12 @@ impl Segmenter {
     /// The utterance so far, lead-in included. Empty while idle.
     pub fn current(&self) -> &[f32] {
         &self.utterance
+    }
+
+    /// [`Self::current`] without the silence that ending it would trim.
+    pub fn trimmed(&self) -> &[f32] {
+        let end = self.last_voiced_end + TAIL_SAMPLES;
+        &self.utterance[..end.min(self.utterance.len())]
     }
 
     /// Where the last voice in [`Self::current`] ends, in samples.
@@ -153,6 +165,9 @@ impl Segmenter {
             self.last_voiced_end = self.utterance.len();
         } else {
             self.silent_run += 1;
+            if self.silent_run == PAUSE_FRAMES && self.voiced_total >= MIN_VOICED_FRAMES {
+                out.push(Segment::Paused);
+            }
         }
 
         if self.silent_run >= HANGOVER_FRAMES {

@@ -23,6 +23,7 @@ fn samples_are_clamped_rather_than_wrapping() {
 fn a_missing_handy_binary_names_the_fix() {
     let transcriber = HandyTranscriber {
         program: "handy-that-does-not-exist".to_string(),
+        timeout: HANDY_TIMEOUT,
         model: crate::model::SMALL_MODEL_ID.to_string(),
         lock: std::sync::Mutex::new(()),
     };
@@ -35,6 +36,23 @@ fn a_missing_handy_binary_names_the_fix() {
         err.contains("in-process engine"),
         "no fallback named: {err}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stuck_handy_is_given_up_on() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let script = std::env::temp_dir().join(format!("shamash-stuck-handy-{}", std::process::id()));
+    std::fs::write(&script, "#!/bin/sh\nexec sleep 30\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let transcriber = HandyTranscriber {
+        program: script.to_string_lossy().into_owned(),
+        timeout: std::time::Duration::from_millis(200),
+        ..HandyTranscriber::new("model")
+    };
+    let error = transcriber.transcribe(&[0.0; 160]).unwrap_err();
+    let _ = std::fs::remove_file(&script);
+    assert!(error.to_string().contains("took longer than"), "{error:#}");
 }
 
 #[test]

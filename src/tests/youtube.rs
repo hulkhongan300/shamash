@@ -164,3 +164,51 @@ async fn a_live_stream_serves_the_whole_file_at_once() {
     }
     panic!("no fresh URL served");
 }
+
+#[test]
+fn a_playlist_page_counts_what_it_leaves_out() {
+    let video = |id: &str, is_playable| innertube_rs::PlaylistVideoItem {
+        id: id.to_string(),
+        title: "Dracula".to_string(),
+        author: "Tame Impala".to_string(),
+        duration_ms: Some(205_000),
+        is_playable,
+        author_id: None,
+        duration: None,
+        thumbnail: None,
+        index: None,
+        set_video_id: None,
+    };
+    let page = PlaylistView {
+        title: "Mine".to_string(),
+        videos: vec![video("aaaaaaaaaaa", true), video("bbbbbbbbbbb", false)],
+        video_count: Some(182),
+        continuation_token: Some("more".to_string()),
+        ..Default::default()
+    };
+    let read = listing(page.clone()).unwrap();
+    assert_eq!((read.title.as_str(), read.tracks.len()), ("Mine", 1));
+    assert_eq!((read.unavailable, read.unread), (1, 180));
+    assert_eq!(read.tracks[0].duration_secs, Some(205.0));
+    assert_eq!(read.tracks[0].video_id.as_deref(), Some("aaaaaaaaaaa"));
+
+    // YouTube counts videos it hides: without a second page they are not "more".
+    let whole = PlaylistView {
+        continuation_token: None,
+        ..page.clone()
+    };
+    assert_eq!(listing(whole).unwrap().unread, 0);
+    // Left to yt-dlp.
+    for odd in [
+        PlaylistView {
+            is_mix: true,
+            ..page.clone()
+        },
+        PlaylistView {
+            videos: Vec::new(),
+            ..page
+        },
+    ] {
+        assert!(listing(odd).is_err());
+    }
+}

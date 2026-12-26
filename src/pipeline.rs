@@ -6,7 +6,7 @@ use crate::player::{Lookup, Player, Spoken, Tone};
 use crate::state::{HttpClientKey, ListenLock};
 use crate::timing::Timing;
 use crate::voice::VoiceService;
-use crate::wake::{ARM_TTL, Armed, BigModels, Heard, Ssrc};
+use crate::wake::{ARM_TTL, Armed, BigModels, Early, Heard, Ssrc};
 use serenity::model::id::GuildId;
 use serenity::prelude::Context as SerenityContext;
 use std::sync::Arc;
@@ -61,6 +61,7 @@ pub struct ListenerPipeline {
     pub models: Arc<BigModels>,
     pub parser: CommandParser,
     pub player: Arc<Player>,
+    early: Early,
     armed: Armed,
     speakers: Speakers,
     lock: ListenLock,
@@ -81,6 +82,7 @@ impl ListenerPipeline {
             models,
             parser,
             player,
+            early: Early::default(),
             armed,
             speakers,
             lock,
@@ -110,6 +112,8 @@ impl ListenerPipeline {
         tokio::spawn(async move {
             while let Some(heard) = heard.recv().await {
                 match heard {
+                    // Acted on as it is heard, below.
+                    Heard::Pause { .. } => {}
                     // Again, in order: the same speaker's last utterance may just have unducked.
                     Heard::Wake { ssrc } => this.player.duck(guild_id, ssrc, true),
                     Heard::Utterance { ssrc, audio, armed } => {
@@ -127,10 +131,12 @@ impl ListenerPipeline {
             }
         });
 
+        // Acted on at once, not behind somebody else's transcription.
         move |heard| {
-            // Acknowledged at once, not behind somebody else's transcription.
-            if let Heard::Wake { ssrc } = heard {
-                self.handle_wake(guild_id, ssrc);
+            match heard {
+                Heard::Pause { ssrc, audio } => return self.early.start(&self.models, ssrc, audio),
+                Heard::Wake { ssrc } => self.handle_wake(guild_id, ssrc),
+                Heard::Utterance { .. } => {}
             }
             let _ = tx.send(heard);
         }
@@ -145,6 +151,8 @@ impl ListenerPipeline {
                 tracing::warn!(guild_id = %guild_id, error = %format!("{e:#}"), "wake tone failed");
             }
         });
+        let player = Arc::clone(&self.player);
+        tokio::spawn(async move { player.warm_up().await });
         let models = Arc::clone(&self.models);
         tokio::task::spawn_blocking(move || {
             if let Err(e) = models.get_or_load() {
@@ -166,7 +174,7 @@ impl ListenerPipeline {
         let timing = Timing::default();
         // Before transcribing, so a Stop pressed meanwhile counts.
         let ticket = self.player.ticket(guild_id);
-        let Some(transcript) = self.transcribe(guild_id, audio, &timing).await else {
+        let Some(transcript) = self.transcribe(guild_id, ssrc, audio, &timing).await else {
             return (false, None);
         };
         let user = self.speakers.user(ssrc).map(|u| u.to_string());
@@ -349,29 +357,18 @@ impl ListenerPipeline {
     async fn transcribe(
         &self,
         guild_id: GuildId,
+        ssrc: Ssrc,
         audio: Vec<f32>,
         timing: &Timing,
     ) -> Option<String> {
-        let models = Arc::clone(&self.models);
         let inferring = Instant::now();
-        let inferred = tokio::task::spawn_blocking(move || {
-            models
-                .get_or_load()
-                .and_then(|model| model.transcribe(&audio))
-        })
-        .await;
+        let inferred = self.early.transcribe(&self.models, ssrc, audio).await;
         timing.record("transcription", inferring.elapsed());
-        match inferred {
-            Ok(Ok(transcript)) => Some(transcript),
-            Ok(Err(e)) => {
+        inferred
+            .inspect_err(|e| {
                 tracing::warn!(guild_id = %guild_id, error = %format!("{e:#}"), "transcription failed");
-                None
-            }
-            Err(e) => {
-                tracing::error!(guild_id = %guild_id, error = %format!("{e:#}"), "transcription task failed");
-                None
-            }
-        }
+            })
+            .ok()
     }
 
     /// `None` when the rewrite is off or produced nothing better.
