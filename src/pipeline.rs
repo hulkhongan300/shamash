@@ -151,6 +151,8 @@ impl ListenerPipeline {
                 tracing::warn!(guild_id = %guild_id, error = %format!("{e:#}"), "wake tone failed");
             }
         });
+        let player = Arc::clone(&self.player);
+        tokio::spawn(async move { player.warm_up().await });
         let models = Arc::clone(&self.models);
         tokio::task::spawn_blocking(move || {
             if let Err(e) = models.get_or_load() {

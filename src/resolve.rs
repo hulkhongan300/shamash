@@ -214,16 +214,26 @@ impl Guard {
         BREAKER_OPEN + BREAKER_JITTER * skew / 6
     }
 
+    /// How many requests could be sent right now.
+    async fn available(&self) -> usize {
+        let mut bucket = self.bucket.lock().await;
+        self.refill(&mut bucket);
+        bucket.tokens as usize
+    }
+
+    fn refill(&self, bucket: &mut Bucket) {
+        let now = TokioInstant::now();
+        let elapsed = now.duration_since(bucket.last).as_secs_f64();
+        bucket.tokens = (bucket.tokens + elapsed * self.rate.per_second).min(self.rate.burst);
+        bucket.last = now;
+    }
+
     /// Waits for a token until `deadline`; false means "no hits", never an error.
     pub async fn take(&self, deadline: tokio::time::Instant) -> bool {
         loop {
             let wait = {
                 let mut bucket = self.bucket.lock().await;
-                let now = TokioInstant::now();
-                let elapsed = now.duration_since(bucket.last).as_secs_f64();
-                bucket.tokens =
-                    (bucket.tokens + elapsed * self.rate.per_second).min(self.rate.burst);
-                bucket.last = now;
+                self.refill(&mut bucket);
                 if bucket.tokens >= 1.0 {
                     bucket.tokens -= 1.0;
                     return true;
@@ -278,6 +288,9 @@ pub trait CatalogProvider: Send + Sync {
     async fn albums(&self, _query: &str) -> Result<Vec<CatalogAlbum>, ProviderError> {
         Ok(Vec::new())
     }
+
+    /// Opens a connection for the search about to come; failing is fine.
+    async fn warm_up(&self) {}
 }
 
 /// YouTube Music's song search, whose hits are also the audio source; needs no account.
@@ -327,6 +340,16 @@ impl CatalogProvider for YtMusic {
     async fn albums(&self, query: &str) -> Result<Vec<CatalogAlbum>, ProviderError> {
         let body = self.post(query, YTMUSIC_ALBUMS_FILTER).await?;
         Ok(parse_albums(&body))
+    }
+
+    async fn warm_up(&self) {
+        // Google's empty answer, made for connection checks: no search is spent.
+        let _ = self
+            .client
+            .get("https://music.youtube.com/generate_204")
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await;
     }
 }
 
@@ -637,6 +660,9 @@ struct Guarded {
     guard: Arc<Guard>,
 }
 
+/// Whether these hits already settle the request.
+pub type Enough<'a> = &'a (dyn Fn(Vec<Hit>) -> bool + Send + Sync);
+
 /// Resolves requests to catalog hits.
 pub struct Catalog {
     providers: Vec<Guarded>,
@@ -708,14 +734,32 @@ impl Catalog {
 
     /// Every catalog hit, merged; never fails, uses whatever arrived within the budget.
     pub async fn hits(&self, target: &Target) -> Vec<Hit> {
+        self.hits_until(target, None).await
+    }
+
+    /// [`Self::hits`], leaving out queries the rate limit would hold up once the others are `enough`.
+    pub async fn hits_until(&self, target: &Target, enough: Option<Enough<'_>>) -> Vec<Hit> {
+        merge(self.answers(target, enough).await)
+    }
+
+    /// Every song answering `query`, unmerged: two recordings of one song stay two.
+    pub async fn songs(&self, query: &str) -> Vec<CatalogTrack> {
+        let target = Target {
+            readings: Vec::new(),
+            raw: query.to_string(),
+        };
+        self.answers(&target, None).await
+    }
+
+    async fn answers(&self, target: &Target, enough: Option<Enough<'_>>) -> Vec<CatalogTrack> {
         let deadline = TokioInstant::now() + self.budget;
         let answers = futures::future::join_all(
             self.providers
                 .iter()
-                .map(|guarded| self.ask(guarded, target, deadline)),
+                .map(|guarded| self.ask(guarded, target, deadline, enough)),
         )
         .await;
-        merge(answers.into_iter().flatten().collect())
+        answers.into_iter().flatten().collect()
     }
 
     /// Runs one provider's queries concurrently, so the wait is the slowest, not the sum; tokenless ones are skipped.
@@ -724,6 +768,7 @@ impl Catalog {
         guarded: &Guarded,
         target: &Target,
         deadline: tokio::time::Instant,
+        enough: Option<Enough<'_>>,
     ) -> Vec<CatalogTrack> {
         if guarded.guard.is_open().await {
             tracing::debug!(
@@ -733,19 +778,32 @@ impl Catalog {
             return Vec::new();
         }
         let queries = self.plan(target);
-        let answers = futures::future::join_all(
-            queries
-                .iter()
-                .map(|query| self.ask_one(guarded, query, deadline)),
-        )
-        .await;
+        let all = |queries| {
+            futures::future::join_all(
+                <[CatalogQuery]>::iter(queries).map(|query| self.ask_one(guarded, query, deadline)),
+            )
+        };
+        let found = |answers: &[Option<Result<Vec<CatalogTrack>, _>>]| -> Vec<CatalogTrack> {
+            let good = answers.iter().flatten().filter_map(|a| a.as_ref().ok());
+            good.flatten().cloned().collect()
+        };
+        let at_once = match enough {
+            // One is left for the album search that runs beside this.
+            Some(_) => guarded.guard.available().await.saturating_sub(1).max(1),
+            None => queries.len(),
+        };
+        let (now, held) = queries.split_at(at_once.min(queries.len()));
+        let mut answers = all(now).await;
+        if !held.is_empty() && !enough.is_some_and(|enough| enough(merge(found(&answers)))) {
+            answers.extend(all(held).await);
+        }
         record(&guarded.guard, &answers).await;
-        answers
-            .into_iter()
-            .flatten()
-            .filter_map(Result::ok)
-            .flatten()
-            .collect()
+        found(&answers)
+    }
+
+    /// Opens the connections a lookup will use, for a request on its way.
+    pub async fn warm_up(&self) {
+        futures::future::join_all(self.providers.iter().map(|g| g.provider.warm_up())).await;
     }
 
     /// Runs one query; `None` if it was never sent.

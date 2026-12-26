@@ -57,7 +57,7 @@ fn other_links_and_words_are_not_spotify_music() {
 }
 
 #[test]
-fn a_song_keeps_its_lead_artist_and_exact_length() {
+fn a_song_keeps_its_artists_and_exact_length() {
     let page = entity(json!({
         "type": "track", "title": "BbY WOW", "duration": 225834,
         "artists": [{"name": "KAROL G"}, {"name": "Judeline"}],
@@ -67,7 +67,7 @@ fn a_song_keeps_its_lead_artist_and_exact_length() {
     };
     assert_eq!(
         (song.artist.as_str(), song.title.as_str()),
-        ("KAROL G", "BbY WOW")
+        ("KAROL G", "BbY WOW (feat. Judeline)")
     );
     assert_eq!(song.duration_secs, Some(225.834));
     assert_eq!(song.video_id, None);
@@ -170,4 +170,26 @@ async fn the_live_pages_are_still_readable() {
         if artist == "Daft Punk" && album.tracks.len() == 13));
     assert!(matches!(playlist.unwrap(), Linked::Playlist(p) if p.tracks.len() > 20));
     assert!(dead.unwrap_err().to_string().contains("nothing public"));
+}
+
+#[test]
+fn a_guest_already_in_the_title_is_not_named_twice() {
+    for (title, read) in [
+        (
+            "Get Lucky (feat. Pharrell Williams)",
+            "Get Lucky (feat. Pharrell Williams)",
+        ),
+        (
+            "Get Lucky - pharrell williams Remix",
+            "Get Lucky (pharrell williams Remix)",
+        ),
+        (
+            "Get Lucky - Live",
+            "Get Lucky (Live) (feat. Pharrell Williams)",
+        ),
+    ] {
+        let node = json!({"title": title, "duration": 1000});
+        let song = song(&node, ["Daft Punk", "Pharrell Williams"].into_iter()).unwrap();
+        assert_eq!(song.title, read);
+    }
 }

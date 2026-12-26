@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
 /// Audio formats to try, best first: AAC in MP4, any m4a, any non-Opus audio, then whatever there is.
@@ -422,6 +422,17 @@ pub async fn save(
     }
 }
 
+/// Puts a waiting song's audio in the cache, so it starts at once and its link cannot expire first.
+pub async fn prefetch(source: &Source, watch_url: &str, in_use: &[PathBuf]) -> anyhow::Result<()> {
+    let timing = Timing::default();
+    // Not the link as it is: a refused one is replaced here, long before anybody waits on it.
+    let source = resolve(source, watch_url, in_use, &timing).await?;
+    if let Some(stream) = Streamable::of(&source) {
+        save(&stream, source.cache(), watch_url, in_use, &timing).await?;
+    }
+    Ok(())
+}
+
 /// Downloads the song whose audio belongs at `cache`, which is `{dir}/{stem}.{ext}`.
 async fn download_again(
     cache: &Path,
@@ -439,7 +450,7 @@ async fn download_again(
 
 /// Writes the stream's audio to `dest`; whole-body read, since files are a few MB.
 async fn fetch_to_file(stream: &Streamable, dest: &Path) -> anyhow::Result<()> {
-    let response = client()
+    let mut response = client()
         .get(&stream.url)
         .headers(stream.headers.clone())
         .header(RANGE, whole_stream(stream.length))
@@ -454,14 +465,22 @@ async fn fetch_to_file(stream: &Streamable, dest: &Path) -> anyhow::Result<()> {
         stream.url,
         response.status()
     );
-    let bytes = response
-        .bytes()
+    let unwritten = || format!("could not write {}", dest.display());
+    let mut file = tokio::fs::File::create(dest)
         .await
-        .with_context(|| format!("could not read {}", stream.url))?;
-    anyhow::ensure!(!bytes.is_empty(), "{} sent no audio", stream.url);
-    tokio::fs::write(dest, &bytes)
+        .with_context(unwritten)?;
+    let mut empty = true;
+    // Chunk by chunk: an hour-long mix does not fit in memory for free.
+    while let Some(chunk) = response
+        .chunk()
         .await
-        .with_context(|| format!("could not write {}", dest.display()))
+        .with_context(|| format!("could not read {}", stream.url))?
+    {
+        file.write_all(&chunk).await.with_context(unwritten)?;
+        empty = false;
+    }
+    anyhow::ensure!(!empty, "{} sent no audio", stream.url);
+    file.flush().await.with_context(unwritten)
 }
 
 /// How long an audio connection may take to open, or send nothing, before it counts as dead.

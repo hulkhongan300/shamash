@@ -117,8 +117,9 @@ YouTube Music lists most songs as a single of their own, so singles never count
 either: "Dracula by Tame Impala" is the song, not the two-track single. Saying
 "album" changes both: only albums are searched, and a single counts.
 
-An album plays from its own playlist on YouTube Music, listed with `yt-dlp`
-and queued in order, the same way a pasted album link is.
+An album plays from its own playlist on YouTube Music, queued in order, the same
+way a pasted album link is. The bot lists it itself, and leaves it to `yt-dlp`
+when that fails.
 
 ## Spotify links
 
@@ -129,8 +130,12 @@ That page needs no account, but it is not an official API and can change. A
 
 An album is looked up in YouTube Music's album search, and each track takes the
 video there with the same title and a running time within four seconds. Songs
-the album lacks there, single songs and playlists are searched for on YouTube
-one at a time and ranked as described below.
+the album lacks there, single songs and playlists are looked up one at a time in
+YouTube Music's song search, by title, artist, version and running time. The
+credited names decide between equals: Cesária Evora's *Sodade* and her duet of it
+with Bonga both run 295 s. Only a song missing there too is searched for on
+YouTube and ranked as described below, and a score under `MATCH_THRESHOLD` is
+reported instead of played.
 
 ## Choosing the upload
 
@@ -162,7 +167,8 @@ A song usually plays before it is cached. The bot asks YouTube for the video's
 AAC stream itself, in about 0.1 s, and leaves it to yt-dlp when YouTube refuses.
 The stream is played straight from YouTube while it is written to the cache in
 the background, so the first audio arrives after a few kilobytes instead of the
-whole file.
+whole file. The next song in the queue is cached while the current one plays, so
+it starts from disk.
 
 The stream URL is signed and expires. If YouTube answers 403, or nothing
 arrives within 2.5 s, the bot opens a new YouTube session and asks again, since

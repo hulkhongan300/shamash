@@ -105,11 +105,9 @@ fn parse_page(page: &str) -> anyhow::Result<Linked> {
 
     let kind = text(entity, "type");
     if kind == "track" {
-        let artist = entity
-            .pointer("/artists/0/name")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        return Ok(Linked::Song(song(entity, artist).context(PAGE_CHANGED)?));
+        let artists = entity.get("artists").and_then(Value::as_array);
+        let names = artists.into_iter().flatten().map(|a| text(a, "name"));
+        return Ok(Linked::Song(song(entity, names).context(PAGE_CHANGED)?));
     }
 
     let rows = entity
@@ -120,16 +118,20 @@ fn parse_page(page: &str) -> anyhow::Result<Linked> {
         .iter()
         // A playlist can hold podcast episodes too.
         .filter(|row| text(row, "entityType") == "track")
-        .filter_map(|row| song(row, lead_artist(text(row, "subtitle"))))
+        .filter_map(|row| song(row, artists(text(row, "subtitle"))))
         .collect();
     let listing = Playlist {
         title: text(entity, "title").to_string(),
         unavailable: rows.len() - tracks.len(),
+        unread: 0,
         tracks,
     };
     Ok(match kind {
         "album" => Linked::Album {
-            artist: lead_artist(text(entity, "subtitle")).to_string(),
+            artist: artists(text(entity, "subtitle"))
+                .next()
+                .unwrap_or_default()
+                .to_string(),
             album: listing,
         },
         _ => Linked::Playlist(listing),
@@ -140,20 +142,26 @@ fn text<'a>(node: &'a Value, key: &str) -> &'a str {
     node.get(key).and_then(Value::as_str).unwrap_or_default()
 }
 
-/// The first of several artists, as an upload's channel names one; a comma inside a name has a plain space after it.
-fn lead_artist(artists: &str) -> &str {
-    artists.split(",\u{a0}").next().unwrap_or_default()
+/// The artists of a credit; a comma inside a name has a plain space after it.
+fn artists(credit: &str) -> impl Iterator<Item = &str> {
+    credit.split(",\u{a0}")
 }
 
-fn song(node: &Value, artist: &str) -> Option<CatalogTrack> {
+/// `artists` starts with the lead one, as an upload's channel names only that; the others go in the title, as on YouTube.
+fn song<'a>(node: &Value, mut artists: impl Iterator<Item = &'a str>) -> Option<CatalogTrack> {
     let title = Some(text(node, "title")).filter(|title| !title.trim().is_empty())?;
+    let artist = artists.next().unwrap_or_default();
+    let named = title.to_lowercase();
+    let guests: Vec<&str> = artists
+        .filter(|guest| !named.contains(&guest.to_lowercase()))
+        .collect();
+    let mut title = playlist::tail_in_brackets(title);
+    if !guests.is_empty() {
+        title += &format!(" (feat. {})", guests.join(" & "));
+    }
     Some(CatalogTrack {
         artist: artist.to_string(),
-        // Spotify's "Song - Live" is "Song (Live)" on YouTube, which is how the matcher reads versions.
-        title: match title.split_once(" - ") {
-            Some((name, version)) => format!("{name} ({version})"),
-            None => title.to_string(),
-        },
+        title,
         duration_secs: node
             .get("duration")
             .and_then(Value::as_f64)

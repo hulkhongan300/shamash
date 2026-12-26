@@ -1,12 +1,14 @@
 //! YouTube through innertube-rs as the `visionos` client, whose audio URLs need no cipher; callers fall back to yt-dlp.
 
 use crate::fetch::Streamable;
+use crate::playlist::Playlist;
+use crate::resolve::CatalogTrack;
 use crate::search::Candidate;
 use anyhow::Context;
-use innertube_rs::endpoints::{player, search};
+use innertube_rs::endpoints::{player, playlist, search};
 use innertube_rs::{
-    GetVideoInfoOptions, PlayerResponse, SearchFilters, SearchResultItem, SearchTypeFilter,
-    SearchVideoItem, Session, SessionOptions, StreamingFormat, VideoDetails,
+    GetVideoInfoOptions, PlayerResponse, PlaylistView, SearchFilters, SearchResultItem,
+    SearchTypeFilter, SearchVideoItem, Session, SessionOptions, StreamingFormat, VideoDetails,
 };
 use reqwest::header::HeaderMap;
 use std::sync::Arc;
@@ -38,6 +40,13 @@ async fn client() -> anyhow::Result<Arc<Session>> {
 /// Opens a new session next time: YouTube refuses the URLs of about one session in five for as long as it lives.
 pub async fn renew_session() {
     CLIENT.lock().await.take();
+}
+
+/// Opens the session now if there is none, for a request on its way.
+pub async fn warm_up() {
+    if let Err(e) = client().await {
+        tracing::debug!("could not open an innertube session early: {e:#}");
+    }
 }
 
 /// A cookie, even empty, stops innertube-rs from reading `.env`, which holds the Discord token.
@@ -75,6 +84,45 @@ pub async fn search(query: &str, count: usize, budget: Duration) -> anyhow::Resu
         })
         .take(count)
         .collect())
+}
+
+/// The first page, up to 100 videos, of a playlist or album: more than the queue holds.
+pub async fn playlist(id: &str) -> anyhow::Result<Playlist> {
+    let view = tokio::time::timeout(LOOKUP_TIMEOUT, async {
+        anyhow::Ok(playlist::get_playlist(&*client().await?, id).await?)
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("innertube took longer than {LOOKUP_TIMEOUT:?}"))??;
+    listing(view)
+}
+
+fn listing(view: PlaylistView) -> anyhow::Result<Playlist> {
+    // A Mix is made up as it plays, so its page lists nothing dependable.
+    anyhow::ensure!(!view.is_mix, "that is a Mix");
+    anyhow::ensure!(!view.videos.is_empty(), "the page lists no videos");
+    let rows = view.videos.len();
+    let more = view.continuation_token.is_some();
+    let tracks: Vec<CatalogTrack> = view
+        .videos
+        .into_iter()
+        .filter(|video| video.is_playable)
+        .map(|video| CatalogTrack {
+            artist: video.author,
+            title: video.title,
+            duration_secs: video.duration_ms.map(|ms| ms as f64 / 1000.0),
+            popularity: None,
+            video_id: Some(video.id),
+        })
+        .collect();
+    Ok(Playlist {
+        title: view.title,
+        unavailable: rows - tracks.len(),
+        unread: match view.video_count {
+            Some(count) if more => (count as usize).saturating_sub(rows),
+            _ => 0,
+        },
+        tracks,
+    })
 }
 
 /// A search hit in the shape the scorer reads.
