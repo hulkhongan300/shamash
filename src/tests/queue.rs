@@ -186,6 +186,26 @@ fn a_guild_gets_its_own_queue() {
 }
 
 #[test]
+fn all_idle_waits_for_every_guild() {
+    let queues = Queues::default();
+    assert!(queues.all_idle(), "nothing was ever queued");
+    let one = queues.get(GuildId::new(1));
+    let two = queues.get(GuildId::new(2));
+    assert!(queues.all_idle());
+
+    two.push(song("playing"));
+    two.advance();
+    two.set_paused(true);
+    assert!(!queues.all_idle(), "a paused song would be lost too");
+
+    one.push(song("waiting"));
+    two.clear();
+    assert!(!queues.all_idle(), "the other guild still has a song");
+    one.clear();
+    assert!(queues.all_idle());
+}
+
+#[test]
 fn a_clone_shares_one_queue() {
     let queue = Queue::default();
     let other = queue.clone();
