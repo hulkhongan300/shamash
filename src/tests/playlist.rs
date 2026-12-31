@@ -130,8 +130,49 @@ async fn the_live_album_lists_in_order() {
         "https://www.youtube.com/playlist?list=OLAK5uy_kW9hN-oBmekJ06jhhfStpwRd5pcRKIztY",
     )
     .unwrap();
-    let playlist = list(&url).await.expect("listing");
+    let id = list_id(&url).unwrap();
+    let (playlist, fallback) = tokio::join!(crate::youtube::playlist(&id), list_with_yt_dlp(&url));
+    let playlist = playlist.expect("listing");
+    assert_eq!(playlist, fallback.expect("the fallback's listing"));
     assert_eq!(playlist.tracks.len(), 11, "{playlist:?}");
     assert_eq!(playlist.tracks[0].title, "The Explanation");
     assert_eq!(playlist.tracks[10].title, "Ayala (Outro)");
+}
+
+/// The catalog's answer to "Cesária Evora Sodade", whose duet runs as long as the song.
+#[test]
+fn a_linked_song_is_not_swapped_for_a_duet_cover_or_live_cut() {
+    let song = |artist: &str, title: &str, secs, id: Option<&str>| CatalogTrack {
+        artist: artist.to_string(),
+        ..track(title, secs, id)
+    };
+    let found = [
+        song("Cesária Evora & Bonga", "Sodade", 295.0, Some("duet")),
+        song("Maria De Souza", "Sodade", 294.6, Some("cover")),
+        song("Cesaria Evora", "Sodade (Live)", 294.6, Some("live")),
+        song("Cesária Evora", "Sodade", 260.0, Some("edit")),
+        song("Cesária Evora", "Sodade", 295.0, Some("solo")),
+    ];
+    let find =
+        |title, secs| find_recording(&song("Cesária Evora", title, secs, None), found.to_vec());
+    assert_eq!(find("Sodade", 294.56).as_deref(), Some("solo"));
+    assert_eq!(
+        find("Sodade (feat. Bonga)", 294.56).as_deref(),
+        Some("duet")
+    );
+    assert_eq!(
+        find("Sodade (Live at the Olympia)", 294.56).as_deref(),
+        Some("live")
+    );
+    assert_eq!(find("Sodade", 200.0), None);
+    assert_eq!(find("Petit Pays", 294.56), None);
+
+    // The catalog adds a translation to some titles, which is not a version.
+    let translated = [
+        song("Tele", "らびゅー - Live", 285.0, Some("live")),
+        song("Tele", "らびゅー - Luv U", 286.0, Some("song")),
+    ];
+    let linked = song("Tele", "らびゅー", 285.0, None);
+    let video = find_recording(&linked, translated.to_vec());
+    assert_eq!(video.as_deref(), Some("song"));
 }

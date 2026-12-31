@@ -588,16 +588,27 @@ pub async fn resolve_request(
         return decide(&known);
     }
 
+    let ranked = |mut hits: Vec<resolve::Hit>| {
+        hits.extend(remembered.iter().cloned());
+        // The matcher keeps this order between equals, so the original comes before its covers.
+        hits.sort_by_key(|hit| Reverse(hit.popularity));
+        hits
+    };
+    let enough = |hits: Vec<resolve::Hit>| {
+        let hits = ranked(hits);
+        matches!(
+            matcher::decide(&heard, &hits, names),
+            matcher::Verdict::Confident(_)
+        )
+    };
     // The target carries every reading of the phrase for the query plan.
-    let mut hits = timing
+    let hits = timing
         .stage(
             "catalog.hits",
-            catalog.hits(&resolve::Target::from_request(request)),
+            catalog.hits_until(&resolve::Target::from_request(request), Some(&enough)),
         )
         .await;
-    hits.extend(remembered);
-    // The matcher keeps this order between equals, so the original comes before its covers.
-    hits.sort_by_key(|hit| Reverse(hit.popularity));
+    let hits = ranked(hits);
 
     let verdict = matcher::decide(&heard, &hits, names);
     // Only when the heard words matched nothing, and only a confident rewrite replaces them.

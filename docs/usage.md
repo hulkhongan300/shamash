@@ -126,9 +126,8 @@ Iuly Neamtu — Dracula (Frappula) (2:17)
   playlist only plays from its link.
 - **Paste a Spotify link** to a song, album or playlist. No Spotify account is
   needed: the bot reads the titles from Spotify and plays the songs from
-  YouTube, so a song may now and then be another upload of it. Private
-  playlists, podcasts and `spotify.link` short links do not work. Open a short
-  link in a browser and paste the `open.spotify.com` address it leads to.
+  YouTube, so a song may now and then be another upload of it. `spotify.link`
+  short links work too. Private playlists, podcasts and artist pages do not.
 - **Press Enter on your own text** without picking a suggestion, and the bot
   searches the catalog and replies with a numbered list, nine to a page:
 

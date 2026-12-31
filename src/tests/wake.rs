@@ -241,7 +241,10 @@ fn speakers_are_kept_apart() {
     let first = gate.push(1, &quiet(50));
     assert!(matches!(
         first[..],
-        [Step::Heard(Heard::Utterance { ssrc: 1, .. })]
+        [
+            Step::Heard(Heard::Pause { ssrc: 1, .. }),
+            Step::Heard(Heard::Utterance { ssrc: 1, .. })
+        ]
     ));
 }
 
@@ -300,6 +303,7 @@ async fn the_loop_delivers_the_wake_before_the_utterance() {
         move |h| {
             seen.lock().unwrap().push(match h {
                 Heard::Wake { .. } => "wake",
+                Heard::Pause { .. } => "pause",
                 Heard::Utterance { .. } => "utterance",
             })
         },
@@ -310,7 +314,10 @@ async fn the_loop_delivers_the_wake_before_the_utterance() {
     tx.send(vec![(1, quiet(60))]).unwrap();
     drop(tx);
     handle.await.unwrap();
-    assert_eq!(order.lock().unwrap().clone(), vec!["wake", "utterance"]);
+    assert_eq!(
+        order.lock().unwrap().clone(),
+        vec!["wake", "pause", "utterance"]
+    );
 }
 
 #[tokio::test]
@@ -336,7 +343,11 @@ async fn the_loop_hears_unlock_while_locked() {
     tx.send(vec![(1, quiet(60))]).unwrap();
     drop(tx);
     handle.await.unwrap();
-    assert_eq!(*heard.lock().unwrap(), 2, "a wake and the utterance");
+    assert_eq!(
+        *heard.lock().unwrap(),
+        3,
+        "a wake, the pause and the utterance"
+    );
 }
 
 /// Taking it would leave the timer nothing to expire, and the music ducked for good.
@@ -359,4 +370,35 @@ fn a_live_arming_is_taken_once() {
     armed.arm(7);
     assert!(armed.take(7));
     assert!(!armed.take(7));
+}
+
+/// Counts its runs, and says how long the audio was.
+struct Counting(std::sync::atomic::AtomicUsize);
+
+impl Transcriber for Counting {
+    fn transcribe(&self, samples: &[f32]) -> anyhow::Result<String> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(samples.len().to_string())
+    }
+}
+
+#[tokio::test]
+async fn an_early_run_is_used_only_for_the_audio_it_heard() {
+    let counting = Arc::new(Counting(Default::default()));
+    let models = Arc::new(BigModels::new(AsrEngine::Direct, "unused", None, None));
+    *models.lock() = Some(counting.clone());
+    let runs = || counting.0.load(std::sync::atomic::Ordering::Relaxed);
+    let early = Early::default();
+
+    early.start(&models, 1, vec![0.0; 10]);
+    let words = early.transcribe(&models, 1, vec![0.0; 10]).await.unwrap();
+    assert_eq!(
+        (words.as_str(), runs()),
+        ("10", 1),
+        "the same audio ran again"
+    );
+
+    early.start(&models, 1, vec![0.0; 10]);
+    let words = early.transcribe(&models, 1, vec![0.0; 30]).await.unwrap();
+    assert_eq!(words, "30", "words of audio that went on");
 }

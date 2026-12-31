@@ -57,7 +57,7 @@ fn other_links_and_words_are_not_spotify_music() {
 }
 
 #[test]
-fn a_song_keeps_its_lead_artist_and_exact_length() {
+fn a_song_keeps_its_artists_and_exact_length() {
     let page = entity(json!({
         "type": "track", "title": "BbY WOW", "duration": 225834,
         "artists": [{"name": "KAROL G"}, {"name": "Judeline"}],
@@ -67,7 +67,7 @@ fn a_song_keeps_its_lead_artist_and_exact_length() {
     };
     assert_eq!(
         (song.artist.as_str(), song.title.as_str()),
-        ("KAROL G", "BbY WOW")
+        ("KAROL G", "BbY WOW (feat. Judeline)")
     );
     assert_eq!(song.duration_secs, Some(225.834));
     assert_eq!(song.video_id, None);
@@ -122,14 +122,43 @@ fn a_dead_link_and_a_changed_page_say_which_they_are() {
     }
 }
 
+#[test]
+fn every_spotify_link_is_kept_from_the_youtube_search() {
+    for link in [
+        "https://spotify.link/hRkBrwub9xb".to_string(),
+        "https://spotify.app.link/hRkBrwub9xb".to_string(),
+        format!("https://open.spotify.com/artist/{ID}"),
+        format!("https://open.spotify.com/track/{ID}"),
+    ] {
+        assert!(is_link(&link), "{link}");
+    }
+    for text in [
+        "spotify.link",
+        "play spotify",
+        "https://youtu.be/dQw4w9WgXcQ",
+    ] {
+        assert!(!is_link(text), "{text}");
+    }
+}
+
+#[test]
+fn a_short_links_page_names_the_song() {
+    let embed = format!("https://open.spotify.com/embed/track/{ID}");
+    let page = format!(
+        "<a href=\"https://open.spotify.com/\">home</a>\
+         <script>go(\"https://open.spotify.com/track/{ID}?si=abc\")</script>"
+    );
+    assert_eq!(linked_url(&page), Some(embed));
+    assert_eq!(linked_url("<a href=\"https://open.spotify.com/\">"), None);
+}
+
 /// Catches Spotify changing the page.
 #[tokio::test]
 #[ignore = "needs the network"]
 async fn the_live_pages_are_still_readable() {
-    let read = async |path: &str| {
-        let url = embed_url(&format!("https://open.spotify.com/{path}")).expect("a link");
-        super::read(&url).await
-    };
+    let read = async |path: &str| super::read(&format!("https://open.spotify.com/{path}")).await;
+    let short = super::read("https://spotify.link/hRkBrwub9xb").await;
+    assert!(matches!(short.unwrap(), Linked::Song(_)));
     let (song, album, playlist, dead) = tokio::join!(
         read("track/3n3Ppam7vgaVa1iaRUc9Lp"),
         read("album/4m2880jivSbbyEGAKfITCa"),
@@ -141,4 +170,26 @@ async fn the_live_pages_are_still_readable() {
         if artist == "Daft Punk" && album.tracks.len() == 13));
     assert!(matches!(playlist.unwrap(), Linked::Playlist(p) if p.tracks.len() > 20));
     assert!(dead.unwrap_err().to_string().contains("nothing public"));
+}
+
+#[test]
+fn a_guest_already_in_the_title_is_not_named_twice() {
+    for (title, read) in [
+        (
+            "Get Lucky (feat. Pharrell Williams)",
+            "Get Lucky (feat. Pharrell Williams)",
+        ),
+        (
+            "Get Lucky - pharrell williams Remix",
+            "Get Lucky (pharrell williams Remix)",
+        ),
+        (
+            "Get Lucky - Live",
+            "Get Lucky (Live) (feat. Pharrell Williams)",
+        ),
+    ] {
+        let node = json!({"title": title, "duration": 1000});
+        let song = song(&node, ["Daft Punk", "Pharrell Williams"].into_iter()).unwrap();
+        assert_eq!(song.title, read);
+    }
 }

@@ -2,8 +2,9 @@
 
 use crate::matcher;
 use crate::resolve::CatalogTrack;
-use crate::search::DURATION_TOLERANCE_SECS;
+use crate::search::{DURATION_TOLERANCE_SECS, every_word};
 use anyhow::Context as _;
+use std::collections::HashSet;
 use std::time::Duration;
 use tokio::process::Command;
 
@@ -67,11 +68,8 @@ pub fn playlist_url(text: &str) -> Option<String> {
     let mut segments = url.path_segments()?;
     match segments.next()? {
         "playlist" => {
-            let list = url
-                .query_pairs()
-                .find(|(key, _)| key == "list")
-                .map(|(_, v)| v.into_owned())?;
-            is_list_id(&list).then(|| format!("https://www.youtube.com/playlist?list={list}"))
+            let list = list_id(text)?;
+            Some(format!("https://www.youtube.com/playlist?list={list}"))
         }
         "browse" => {
             let id = segments.next()?;
@@ -89,10 +87,31 @@ pub struct Playlist {
     pub tracks: Vec<CatalogTrack>,
     /// Private, deleted, or id-less entries left out.
     pub unavailable: usize,
+    /// How many more there are than were read.
+    pub unread: usize,
 }
 
-/// Lists a playlist without downloading anything.
+/// Lists a playlist without downloading anything: in process, or with yt-dlp when that fails.
 pub async fn list(url: &str) -> anyhow::Result<Playlist> {
+    if let Some(id) = list_id(url) {
+        match crate::youtube::playlist(&id).await {
+            Ok(playlist) => return Ok(playlist),
+            Err(e) => tracing::info!("innertube could not list {url}, so yt-dlp does: {e:#}"),
+        }
+    }
+    list_with_yt_dlp(url).await
+}
+
+/// The `list` of a playlist link.
+fn list_id(url: &str) -> Option<String> {
+    parse(url)?
+        .query_pairs()
+        .find(|(key, _)| key == "list")
+        .map(|(_, v)| v.into_owned())
+        .filter(|id| is_list_id(id))
+}
+
+async fn list_with_yt_dlp(url: &str) -> anyhow::Result<Playlist> {
     let mut command = Command::new("yt-dlp");
     command
         .kill_on_drop(true)
@@ -155,23 +174,60 @@ fn parse_listing(json: &serde_json::Value) -> anyhow::Result<Playlist> {
         title,
         tracks,
         unavailable,
+        unread: 0,
     })
 }
 
-/// Gives each of `tracks` the video of the same recording in `found`: same title, closest running time.
+/// Gives each of `tracks` the video of the same recording in `found`, the same album elsewhere.
 pub fn adopt_videos(tracks: &mut [CatalogTrack], found: &[CatalogTrack]) {
     for track in tracks {
-        let title = matcher::normalize(&track.title);
-        track.video_id = found
-            .iter()
-            .filter(|video| matcher::normalize(&video.title) == title)
-            .filter_map(|video| {
-                let gap = (video.duration_secs? - track.duration_secs?).abs();
-                (gap <= DURATION_TOLERANCE_SECS).then_some((gap, video))
-            })
-            .min_by(|(a, _), (b, _)| a.total_cmp(b))
-            .and_then(|(_, video)| video.video_id.clone());
+        track.video_id = same_recording(track, found);
     }
+}
+
+/// The video of `track` among catalog search results, which hold covers and other versions too.
+pub fn find_recording(track: &CatalogTrack, mut found: Vec<CatalogTrack>) -> Option<String> {
+    let said = every_word(&track.title);
+    found.retain(|song| {
+        matcher::same_artist(&track.artist, &song.artist)
+            && matcher::right_version(&said, &tail_in_brackets(&song.title))
+    });
+    same_recording(track, &found)
+}
+
+/// "Song - Live" as "Song (Live)", which is how the matcher reads versions; a translated title follows a dash too.
+pub fn tail_in_brackets(title: &str) -> String {
+    match title.split_once(" - ") {
+        Some((name, tail)) => format!("{name} ({tail})"),
+        None => title.to_string(),
+    }
+}
+
+/// Seconds of running time that one word only one side has weighs as much as, so a duet as long as the solo loses.
+const STRAY_WORD_SECS: f64 = 2.0;
+
+/// The video in `found` with the title of `track` and about its length: closest in length and in credited names.
+fn same_recording(track: &CatalogTrack, found: &[CatalogTrack]) -> Option<String> {
+    let title = matcher::normalize(&track.title);
+    let words = credited(track);
+    found
+        .iter()
+        .filter(|video| matcher::normalize(&tail_in_brackets(&video.title)) == title)
+        .filter_map(|video| {
+            let gap = (video.duration_secs? - track.duration_secs?).abs();
+            let stray = words.symmetric_difference(&credited(video)).count();
+            (gap <= DURATION_TOLERANCE_SECS)
+                .then_some((gap + STRAY_WORD_SECS * stray as f64, video))
+        })
+        .min_by(|(a, _), (b, _)| a.total_cmp(b))
+        .and_then(|(_, video)| video.video_id.clone())
+}
+
+/// The words of a track's artists and title, bracketed ones included.
+fn credited(track: &CatalogTrack) -> HashSet<String> {
+    let text = every_word(&format!("{} {}", track.artist, track.title));
+    let words = matcher::normalize(&text);
+    words.split(' ').map(String::from).collect()
 }
 
 /// Tracks that fit the queue; cut from the end so an album starts at track one.

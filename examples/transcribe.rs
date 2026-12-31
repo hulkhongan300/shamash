@@ -95,6 +95,8 @@ fn main() -> anyhow::Result<()> {
         for h in heard {
             match h {
                 Heard::Wake { .. } => println!(">>> [{seconds:6.2}s] wake word heard (tone 1)"),
+                // The bot would start transcribing here; this run does it at the end.
+                Heard::Pause { .. } => {}
                 Heard::Utterance {
                     audio,
                     armed: was_armed,
