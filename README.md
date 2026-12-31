@@ -27,8 +27,8 @@ leaves the host.
   track. Without "album", the bot plays the album when no song has that name,
   and asks when one does. See [Albums](docs/usage.md#albums).
 - **Always on, and cheap.** Only a voice detector runs continuously. The small
-  wake model runs while someone is talking, and the large model only on an
-  utterance that had the wake word in it.
+  wake model runs while someone is talking, and the large model once per
+  finished sentence at most.
 - **Finds the right upload.** A request is resolved against YouTube Music's
   song catalog, so the artist's own upload beats a remix or a re-upload. If it
   is not sure, it asks instead of guessing.
@@ -75,7 +75,7 @@ else is optional; see [Settings](docs/configuration.md#settings).
 
 Either in Docker, which needs nothing else installed, or from source.
 
-The two speech models, about 1 GB together, download on the first start and
+The two speech models, about 700 MB together, download on the first start and
 are kept from then on. `MODEL_DOWNLOAD=off` turns that off, for a machine that
 must not reach out; then fetch them yourself (see
 [The two models](docs/configuration.md#the-two-models)).

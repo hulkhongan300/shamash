@@ -93,10 +93,22 @@ fn main() -> anyhow::Result<()> {
             }
         }
         for h in heard {
+            // As the bot does it: the larger model hears the sentence, and nothing happens without a request in it.
+            let (h, second) = match h {
+                Heard::Missed { ssrc, audio } if config.sentence_check => (
+                    Heard::Utterance {
+                        ssrc,
+                        audio,
+                        armed: false,
+                    },
+                    true,
+                ),
+                h => (h, false),
+            };
             match h {
                 Heard::Wake { .. } => println!(">>> [{seconds:6.2}s] wake word heard (tone 1)"),
                 // The bot would start transcribing here; this run does it at the end.
-                Heard::Pause { .. } => {}
+                Heard::Pause { .. } | Heard::Missed { .. } => {}
                 Heard::Utterance {
                     audio,
                     armed: was_armed,
@@ -120,7 +132,8 @@ fn main() -> anyhow::Result<()> {
                     let started = Instant::now();
                     let transcript = model.transcribe(&audio)?;
                     println!(
-                        ">>> utterance of {:.2} s transcribed in {:?}: {transcript:?}",
+                        ">>> {}utterance of {:.2} s transcribed in {:?}: {transcript:?}",
+                        if second { "missed " } else { "" },
                         audio.len() as f32 / 16_000.0,
                         started.elapsed()
                     );

@@ -50,6 +50,8 @@ pub enum Heard {
         /// Follows a bare wake word, so it is the request without one.
         armed: bool,
     },
+    /// A finished utterance the small model heard no wake word in; the larger one may.
+    Missed { ssrc: Ssrc, audio: Vec<f32> },
 }
 
 /// What one push asked the caller to do.
@@ -268,7 +270,12 @@ impl WakeGate {
             return vec![Heard::Utterance { ssrc, audio, armed }];
         }
         if !self.parser.wakes_on(transcript) {
-            return Vec::new();
+            // No words at all is a cough or a click.
+            return closing
+                .filter(|_| transcript.contains(char::is_alphanumeric))
+                .map(|audio| Heard::Missed { ssrc, audio })
+                .into_iter()
+                .collect();
         }
         match (closing, speaker) {
             (Some(audio), _) => vec![
@@ -387,6 +394,12 @@ impl Early {
         self.lock().insert(ssrc, (audio, task));
     }
 
+    /// Keeps the words `audio` turned out to hold, so it is not transcribed again.
+    pub fn keep(&self, ssrc: Ssrc, audio: Vec<f32>, words: String) {
+        let done = tokio::spawn(std::future::ready(Ok(words)));
+        self.lock().insert(ssrc, (audio, done));
+    }
+
     /// The words of `audio`: the run already begun on exactly this audio, else a new one.
     pub async fn transcribe(
         &self,
@@ -412,7 +425,7 @@ impl Early {
     }
 }
 
-/// The larger model, loaded on first wake word then kept; the load blocks.
+/// The larger model, loaded on first use then kept; the load blocks.
 pub struct BigModels {
     engine: AsrEngine,
     model: String,
@@ -456,7 +469,7 @@ impl BigModels {
     }
 
     /// Loads if need be and transcribes, off the async threads.
-    fn transcribing(self: &Arc<Self>, audio: Vec<f32>) -> Transcribing {
+    pub fn transcribing(self: &Arc<Self>, audio: Vec<f32>) -> Transcribing {
         let models = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
             models
