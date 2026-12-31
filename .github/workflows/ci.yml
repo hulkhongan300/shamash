@@ -16,6 +16,9 @@ jobs:
     runs-on: ubuntu-latest
     # The Docker build stage's Debian and Rust; the runners cannot always reach Ubuntu's own mirrors.
     container: rust:1.98-trixie
+    env:
+      # With debug info on, clippy and the tests each compile their own ggml, minutes apiece.
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@v4
       # ggml's Vulkan backend compiles its shaders at build time, hence `glslc` and the headers; libopus is songbird's.
@@ -26,6 +29,10 @@ jobs:
             cmake pkg-config libopus-dev libvulkan-dev glslc spirv-headers
           rustup component add rustfmt clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            web
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Lint

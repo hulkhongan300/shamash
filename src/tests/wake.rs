@@ -103,9 +103,12 @@ fn ordinary_speech_is_not_delivered() {
     };
     assert!(window.len() <= samples(WAKE_WINDOW));
     assert!(
-        gate.transcribed(1, "what is for lunch", Some(audio), false)
+        gate.transcribed(1, "", Some(audio.clone()), false)
             .is_empty()
     );
+    // Only offered for a second check.
+    let heard = gate.transcribed(1, "what is for lunch", Some(audio.clone()), false);
+    assert!(matches!(&heard[..], [Heard::Missed { ssrc: 1, audio: a }] if *a == audio));
 }
 
 #[test]
@@ -305,6 +308,7 @@ async fn the_loop_delivers_the_wake_before_the_utterance() {
                 Heard::Wake { .. } => "wake",
                 Heard::Pause { .. } => "pause",
                 Heard::Utterance { .. } => "utterance",
+                Heard::Missed { .. } => "missed",
             })
         },
     ));
@@ -401,4 +405,9 @@ async fn an_early_run_is_used_only_for_the_audio_it_heard() {
     early.start(&models, 1, vec![0.0; 10]);
     let words = early.transcribe(&models, 1, vec![0.0; 30]).await.unwrap();
     assert_eq!(words, "30", "words of audio that went on");
+
+    let before = runs();
+    early.keep(1, vec![0.0; 40], "groovy play dracula".into());
+    let words = early.transcribe(&models, 1, vec![0.0; 40]).await.unwrap();
+    assert_eq!((words.as_str(), runs()), ("groovy play dracula", before));
 }

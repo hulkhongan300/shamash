@@ -127,6 +127,8 @@ pub struct Config {
     pub library_path: Option<std::path::PathBuf>,
     /// `STICKY_DASHBOARD`: move the dashboard back down after any message in its channel.
     pub sticky_dashboard: bool,
+    /// `SENTENCE_CHECK`: the request model also listens for a wake word, once per finished sentence.
+    pub sentence_check: bool,
 }
 
 /// Song memory path unless `LIBRARY_PATH` is set; the image uses `/data/library.json`.
@@ -172,7 +174,13 @@ impl Config {
             None => Some(crate::model::REQUEST_PROMPT.to_string()),
         };
         let alert_channel_id = parse_optional_id(std::env::var("ALERT_CHANNEL_ID").ok())?;
+        // Other request models may be slow, or (Whisper) prompted with the wake word and likely to imagine it.
+        let sentence_check = env_bool(
+            "SENTENCE_CHECK",
+            asr_engine == AsrEngine::Direct && request_model == crate::model::DEFAULT_MODEL_ID,
+        )?;
         Ok(Self {
+            sentence_check,
             resolve_budget: std::time::Duration::from_millis(env_usize(
                 "RESOLVE_BUDGET_MS",
                 DEFAULT_RESOLVE_BUDGET_MS as usize,

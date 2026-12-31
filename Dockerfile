@@ -5,34 +5,28 @@ ARG RUST_VERSION=1.98
 ARG DEBIAN_RELEASE=trixie
 
 # ---------------------------------------------------------------- build ----
-# cargo-chef compiles the dependencies in a layer of their own: CI's cache keeps layers, not `--mount=type=cache` folders.
-FROM rust:${RUST_VERSION}-${DEBIAN_RELEASE} AS chef
+FROM rust:${RUST_VERSION}-${DEBIAN_RELEASE} AS build
 
 # cmake builds transcribe.cpp; libvulkan-dev, glslc and spirv-headers are its Vulkan backend; libopus-dev is songbird's codec.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       cmake pkg-config libopus-dev libvulkan-dev glslc spirv-headers \
  && rm -rf /var/lib/apt/lists/*
-
-ARG CARGO_CHEF_VERSION=0.1.78
-RUN cargo install cargo-chef --locked --version ${CARGO_CHEF_VERSION}
 WORKDIR /src
-
-# The recipe is the dependency graph without the code, so a code-only edit keeps the layer below cached.
-FROM chef AS plan
-COPY . .
-RUN cargo chef prepare --recipe-path recipe.json
-
-FROM chef AS build
 
 # A fixed AVX2 build: left alone, ggml tunes itself for the build machine and crashes on others. Set it empty to build for this machine only.
 ARG TRANSCRIBE_CMAKE_ARGS=-DGGML_NATIVE=OFF
 
-COPY --from=plan /src/recipe.json recipe.json
-RUN cargo chef cook --release --locked --recipe-path recipe.json
+# Stub sources, so the dependencies get a layer only these two files can invalidate: CI's cache keeps layers, not `--mount=type=cache` folders.
+COPY Cargo.toml Cargo.lock ./
+# `cargo clean` is what keeps the stub out of the image: cargo takes sources older than the stub's build for already built.
+RUN mkdir src && touch src/lib.rs && echo 'fn main() {}' > src/main.rs \
+ && cargo build --release --locked \
+ && cargo clean --release --locked -p shamash \
+ && rm -rf src target/release/build/transcribe-cpp-sys-*/out/build
 
 COPY . .
-# The commit `/version` reports; declared after the cook so a new commit does not rebuild the dependencies.
+# The commit `/version` reports; declared after the dependencies so a new commit does not rebuild the dependencies.
 ARG GIT_SHA=
 RUN cargo build --release --locked \
  && cp target/release/shamash /usr/local/bin/shamash
@@ -68,10 +62,9 @@ RUN apt-get update \
  # Lavapipe is Vulkan on the CPU: with no GPU it would be picked as one, and is slower than ggml's own CPU backend.
  && rm -f /usr/share/vulkan/icd.d/lvp_icd*.json
 
-COPY --from=tools /usr/local/bin/deno /usr/local/bin/yt-dlp /usr/local/bin/
-
-COPY --from=build /usr/local/bin/shamash /usr/local/bin/shamash
-COPY --chmod=0755 docker/entrypoint.sh /usr/local/bin/entrypoint.sh
+# `--link` and the binary last: a new binary then builds and pushes without unpacking the layers under it.
+COPY --link --from=tools /usr/local/bin/deno /usr/local/bin/yt-dlp /usr/local/bin/
+COPY --link --chmod=0755 docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 
 # Everything that must survive a restart lives under /data: the models, the song cache and the song memory.
 ENV HF_HOME=/data/models \
@@ -79,6 +72,7 @@ ENV HF_HOME=/data/models \
     LIBRARY_PATH=/data/library.json
 WORKDIR /data
 VOLUME ["/data"]
+COPY --link --from=build /usr/local/bin/shamash /usr/local/bin/shamash
 
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 CMD ["shamash"]

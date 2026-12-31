@@ -3,6 +3,7 @@ use crate::dashboard;
 use crate::direct::DirectTranscriber;
 use crate::parakeet::HandyTranscriber;
 use crate::player::{Owner, Page, Player};
+use crate::queue::Queues;
 use crate::resolve;
 use crate::state::{
     BigModelsKey, ConfigKey, HttpClientKey, ListenLock, ListenLockKey, PlayerKey, TranscriberKey,
@@ -127,6 +128,23 @@ fn log_configuration(config: &Config) {
     );
 }
 
+/// Kept fresh while there is a song; `deploy/shamash-update.sh` puts off the restart until it goes stale.
+const PLAYING_FILE: &str = "/tmp/shamash-playing";
+
+/// Refreshed rather than removed at the end, so a crash mid-song cannot hold updates back for good.
+async fn mark_playing(queues: Queues) {
+    let mut tick = tokio::time::interval(Duration::from_secs(10));
+    loop {
+        tick.tick().await;
+        if !queues.all_idle()
+            && let Err(e) = std::fs::write(PLAYING_FILE, "")
+        {
+            tracing::warn!(path = PLAYING_FILE, error = %e, "could not mark that a song is playing; an update may interrupt it");
+            return;
+        }
+    }
+}
+
 pub struct Handler;
 
 /// The slash commands, in one place so both registrations cannot disagree.
@@ -179,13 +197,9 @@ impl EventHandler for Handler {
         };
         match resolve::Catalog::from_config(&config) {
             Ok(catalog) => {
-                ctx.data
-                    .write()
-                    .await
-                    .insert::<PlayerKey>(Arc::new(player_with_memory(
-                        Player::new(manager, Arc::new(catalog)),
-                        &config,
-                    )));
+                let player = player_with_memory(Player::new(manager, Arc::new(catalog)), &config);
+                tokio::spawn(mark_playing(player.queues.clone()));
+                ctx.data.write().await.insert::<PlayerKey>(Arc::new(player));
             }
             Err(e) => {
                 tracing::error!(error = %format!("{e:#}"), "could not reach the song catalog, playback is disabled")

@@ -12,7 +12,8 @@ use serenity::prelude::Context as SerenityContext;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
-use tokio::sync::mpsc::unbounded_channel;
+use tokio::sync::Semaphore;
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 /// What a transcribed utterance turned out to be.
 #[derive(Debug, PartialEq)]
@@ -55,9 +56,12 @@ struct Job {
     timing: Timing,
 }
 
+/// Second checks allowed at once; past that the larger model is not keeping up, and requests need it more.
+const SECOND_CHECKS: usize = 2;
+
 /// Turns what [`crate::wake`] hears into acknowledgements and songs.
 pub struct ListenerPipeline {
-    /// Loaded on the first wake word, not at startup.
+    /// Loaded on first use, not at startup.
     pub models: Arc<BigModels>,
     pub parser: CommandParser,
     pub player: Arc<Player>,
@@ -67,6 +71,7 @@ pub struct ListenerPipeline {
     lock: ListenLock,
     /// Wordless utterances, logged with the next real one.
     muted_utterances: AtomicUsize,
+    second_checks: Semaphore,
 }
 
 impl ListenerPipeline {
@@ -87,6 +92,7 @@ impl ListenerPipeline {
             speakers,
             lock,
             muted_utterances: AtomicUsize::new(0),
+            second_checks: Semaphore::new(SECOND_CHECKS),
         }
     }
 
@@ -99,6 +105,7 @@ impl ListenerPipeline {
     ) -> impl Fn(Heard) + Send + 'static {
         let (tx, mut heard) = unbounded_channel::<Heard>();
         let (jobs, mut waiting) = unbounded_channel::<Job>();
+        let sentence_check = config.sentence_check;
 
         // Songs load on their own task, in order, so "groovy stop" is heard while one is loading.
         let (this, song_ctx, song_config) = (Arc::clone(&self), ctx.clone(), config.clone());
@@ -113,7 +120,7 @@ impl ListenerPipeline {
             while let Some(heard) = heard.recv().await {
                 match heard {
                     // Acted on as it is heard, below.
-                    Heard::Pause { .. } => {}
+                    Heard::Pause { .. } | Heard::Missed { .. } => {}
                     // Again, in order: the same speaker's last utterance may just have unducked.
                     Heard::Wake { ssrc } => this.player.duck(guild_id, ssrc, true),
                     Heard::Utterance { ssrc, audio, armed } => {
@@ -135,11 +142,62 @@ impl ListenerPipeline {
         move |heard| {
             match heard {
                 Heard::Pause { ssrc, audio } => return self.early.start(&self.models, ssrc, audio),
+                Heard::Missed { ssrc, audio } => {
+                    if sentence_check {
+                        let (this, tx) = (Arc::clone(&self), tx.clone());
+                        tokio::spawn(async move {
+                            this.check_again(guild_id, ssrc, audio, tx).await;
+                        });
+                    }
+                    return;
+                }
                 Heard::Wake { ssrc } => self.handle_wake(guild_id, ssrc),
                 Heard::Utterance { .. } => {}
             }
             let _ = tx.send(heard);
         }
+    }
+
+    /// Has the larger model listen for a wake word the small one missed, and acts as if it had been heard.
+    async fn check_again(
+        self: &Arc<Self>,
+        guild_id: GuildId,
+        ssrc: Ssrc,
+        audio: Vec<f32>,
+        tx: UnboundedSender<Heard>,
+    ) {
+        let Ok(_permit) = self.second_checks.try_acquire() else {
+            tracing::debug!(guild_id = %guild_id, "larger model is busy; not checking for a missed wake word");
+            return;
+        };
+        let transcript = match self.models.transcribing(audio.clone()).await {
+            Ok(Ok(transcript)) => transcript,
+            Ok(Err(e)) => {
+                tracing::warn!(guild_id = %guild_id, error = %format!("{e:#}"), "check for a missed wake word failed");
+                return;
+            }
+            Err(e) => {
+                tracing::warn!(guild_id = %guild_id, error = %e, "check for a missed wake word failed");
+                return;
+            }
+        };
+        // Nothing is logged here: this is mostly people talking to each other.
+        if self.lock.is_locked(guild_id)
+            || matches!(
+                understand(&self.parser, &transcript, false),
+                Understood::Nothing(_)
+            )
+        {
+            return;
+        }
+        self.early.keep(ssrc, audio.clone(), transcript);
+        self.handle_wake(guild_id, ssrc);
+        let _ = tx.send(Heard::Wake { ssrc });
+        let _ = tx.send(Heard::Utterance {
+            ssrc,
+            audio,
+            armed: false,
+        });
     }
 
     /// Ducks and plays the wake tone, warming the larger model while the speaker is still talking.

@@ -17,7 +17,7 @@ services:
     init: true
     env_file: .env
     volumes:
-      # Models (~1 GB, downloaded on the first start), the song cache, and the
+      # Models (~700 MB, downloaded on the first start), the song cache, and the
       # bot's data. Kept across rebuilds and updates.
       - shamash-data:/data
     devices:

@@ -25,8 +25,9 @@ means `ask`.
 | --- | --- | --- |
 | `WAKE_WORDS` | `groovy` | Comma-separated wake words. See [Choosing wake words](#choosing-wake-words) |
 | `WAKE_MODEL` | Parakeet TDT+CTC 110M | The small, always-loaded model. A `.gguf` path or a Hugging Face model id |
-| `REQUEST_MODEL` | Whisper large-v3-turbo | The large model, loaded on the first wake word. A `.gguf` path or a Hugging Face model id. `PARAKEET_MODEL` is the old name and still works |
+| `REQUEST_MODEL` | Cohere Transcribe 2.0 Nano | The large model, loaded on first use. A `.gguf` path or a Hugging Face model id. `PARAKEET_MODEL` is the old name and still works |
 | `ASR_PROMPT` | an example request | Example text for models that take a prompt (Whisper does). `off` disables it |
+| `SENTENCE_CHECK` | on with the default `REQUEST_MODEL` | Let the large model listen once to each finished sentence the small one heard no wake word in. Catches accents, for one run of the large model per sentence said. Off by default with any other model |
 | `ASR_LANGUAGE` | detected | ISO-639-1 codes, such as `en` or `en,pt`. See [The two models](#the-two-models) |
 | `ASR_ENGINE` | `direct` | `direct` runs transcribe.cpp in-process. `handy` shells out to the Handy app, for comparing engines only |
 | `VOICE_DIAG` | off | Set to `1` to log how loud each speaker is |
@@ -52,10 +53,10 @@ The models are loaded differently, which is the whole reason there are two:
 
 | | `WAKE_MODEL` | `REQUEST_MODEL` |
 | --- | --- | --- |
-| Loaded | at startup, always resident | on the first wake word, then resident |
-| Runs | every 250 ms while someone is talking | once per utterance with the wake word in it |
+| Loaded | at startup, always resident | on first use, then resident |
+| Runs | every 250 ms while someone is talking | once per finished sentence, or only those with the wake word (`SENTENCE_CHECK`) |
 | Job | hear one short word | turn the whole utterance into text |
-| Default | `parakeet-tdt_ctc-110m` | `whisper-large-v3-turbo` |
+| Default | `parakeet-tdt_ctc-110m` | `cohere-transcribe-2.0-nano` |
 
 Either setting takes a path to any `.gguf` that transcribe.cpp supports, or a
 Hugging Face id resolved against the local cache. A model id that is not in the
@@ -63,55 +64,55 @@ cache yet is downloaded on startup. To fetch the defaults yourself instead:
 
 ```sh
 huggingface-cli download handy-computer/parakeet-tdt_ctc-110m-gguf parakeet-tdt_ctc-110m-Q8_0.gguf
-huggingface-cli download handy-computer/whisper-large-v3-turbo-gguf whisper-large-v3-turbo-Q8_0.gguf
+huggingface-cli download handy-computer/cohere-transcribe-2.0-nano-gguf cohere-transcribe-2.0-nano-Q8_0.gguf
 ```
 
 **GPU.** Inference runs on the GPU through ggml's Vulkan backend when it is
 available, and on the CPU otherwise. The startup log names the device each
 model bound to (`backend=Vulkan0 device=Vulkan0`), so a fall back to the CPU
-is visible. Whisper large-v3-turbo takes about 1 s per short request on a GPU
-and about 17 s on a CPU.
+is visible.
+
+**Why Cohere Nano?** On 108 synthesised English requests it wrote the song and
+artist exactly right 62 times, against 42 for Parakeet v3 and 67 for Whisper
+large-v3-turbo, which took about ten times as long. It knows 14 languages,
+Portuguese and Spanish included. For any other language, use Whisper, which
+needs a GPU (about 1 s per short request, against about 17 s on a CPU):
+
+```sh
+REQUEST_MODEL=handy-computer/whisper-large-v3-turbo-gguf/whisper-large-v3-turbo-Q8_0.gguf
+```
 
 **The prompt.** Whisper is given an example request as a prompt (`ASR_PROMPT`,
 by default "Groovy, play Dracula by Tame Impala. Play Bohemian Rhapsody by
 Queen."). It continues in the style of its prompt, so names come back spelled
-as names. On five synthesised requests for artists not in the prompt, it got
-all five right. With `ASR_PROMPT=off` it wrote "Taman Pala" for Tame Impala.
-Models that cannot take a prompt ignore it.
-
-**English only and no GPU?** Parakeet v2 takes about 0.1 s per request:
-
-```sh
-REQUEST_MODEL=handy-computer/parakeet-tdt-0.6b-v2-gguf/parakeet-tdt-0.6b-v2-Q8_0.gguf
-```
-
-It cannot be prompted, though, and in the same comparison it spelled only two
-of the five artists right.
+as names. With `ASR_PROMPT=off` it wrote "Taman Pala" for Tame Impala. Models
+that cannot take a prompt, the default included, ignore it.
 
 **Language.** `ASR_LANGUAGE` takes ISO-639-1 codes: `en`, `pt` or `es`. It
 does not take `pt-PT`, `pt_PT` or `Portuguese`. Pinning one language makes
 Whisper render other languages as English words, and a misheard title is a
-wrong song. For a channel that speaks English and Portuguese, set `en,pt`:
-Whisper detects the language, and if it picks one outside the list it
-transcribes again as the first code. Each model keeps only the codes it knows,
+wrong song. For a channel that speaks English and Portuguese, set `en,pt`: the
+model detects the language. If it reports one outside the list, as Whisper
+can, the bot transcribes again as the first code; the default model does not
+report what it picked. Each model keeps only the codes it knows,
 so the English-only wake model just uses `en`. The bot will not start if a
-model knows none of them. Unset, Whisper detects among all 100 languages. Some
-models (Canary, Nemotron) produce no text without a hint, so set one for those.
+model knows none of them. Unset, the model detects among all the languages it
+knows. Some models (Canary, Nemotron) produce no text without a hint, so set
+one for those.
 
 ### Portuguese
 
 Commands can be said in Portuguese ("groovy, toca Garota de Ipanema"; see
-[usage](usage.md)) once the request model writes Portuguese. Whisper does;
-Parakeet v2 does not. Parakeet v3 is as fast and knows 25 European languages:
+[usage](usage.md)). The default request model writes Portuguese, and so do
+Whisper and Parakeet v3; Parakeet v2 does not:
 
 ```sh
-REQUEST_MODEL=handy-computer/parakeet-tdt-0.6b-v3-gguf/parakeet-tdt-0.6b-v3-Q8_0.gguf
 ASR_LANGUAGE=en,pt
 ```
 
-The wake model stays English only. In tests with four synthesised Portuguese
-voices it woke on 1 of 120 Portuguese commands, so for now this works mostly
-for speakers who say "groovy" the English way.
+The wake model knows only English: in tests with four synthesised Portuguese
+voices it woke on 2 of 32 Portuguese commands. With `SENTENCE_CHECK` on, as it
+is by default, the request model caught most of the rest (22 of 32 in all).
 
 ## Choosing wake words
 

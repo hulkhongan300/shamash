@@ -2,9 +2,9 @@
 
 use std::path::{Path, PathBuf};
 
-/// Whisper large-v3-turbo Q8_0: promptable, so it spells artist names best.
+/// Cohere Transcribe 2.0 Nano Q8_0: near Whisper turbo on song names at about a tenth of the time.
 pub const DEFAULT_MODEL_ID: &str =
-    "handy-computer/whisper-large-v3-turbo-gguf/whisper-large-v3-turbo-Q8_0.gguf";
+    "handy-computer/cohere-transcribe-2.0-nano-gguf/cohere-transcribe-2.0-nano-Q8_0.gguf";
 
 /// Fast-loading wake model, also the Handy engine's default (it loads per utterance).
 pub const SMALL_MODEL_ID: &str =

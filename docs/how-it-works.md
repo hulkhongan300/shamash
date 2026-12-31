@@ -53,6 +53,12 @@ While someone talks, the small wake model checks the last two seconds every
 model when the speaker stops, so the request is transcribed in one piece, wake
 word included.
 
+The small model misses "groovy" in many accents. When a sentence ends and it
+heard no wake word, the large model listens to that sentence once
+(`SENTENCE_CHECK`). If it finds a request, the bot acts on it as usual, with the
+tone after the sentence instead of during it. Anything else is dropped, and
+only debug logging shows it.
+
 An utterance ends after 640 ms of silence, but the large model starts after
 256 ms. If nothing more is said, it has heard exactly what it would have, so the
 words are ready about 0.4 s sooner. If the speaker carries on, that run is
