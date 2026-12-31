@@ -311,6 +311,12 @@ impl Queues {
         let mut queues = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         queues.entry(guild_id).or_default().clone()
     }
+
+    /// Whether no guild has a song playing, paused or waiting, so a restart loses nothing.
+    pub fn all_idle(&self) -> bool {
+        let queues = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        queues.values().all(Queue::is_idle)
+    }
 }
 
 #[cfg(test)]
